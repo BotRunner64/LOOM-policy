@@ -26,7 +26,7 @@ For training across sources with two observations, use the
 `--data` accepts one or more layout, source or export directories. The loader
 looks for `meta/info.json` at the supplied level and up to two levels below it.
 It expects LeRobot v3.0 at 30 Hz, a 26-value `observation.state` and at least
-one recognized camera. Use all three [ReBot views](policy.md#prepare-an-observation)
+one recognized camera. Use all three [ReBot views](inference.md#prepare-an-observation)
 for the controller. At least one episode must have 51 or more frames.
 
 **Normalization.** The Packing preset points to a file in a sibling
@@ -141,7 +141,8 @@ average errors across both arms and the entire horizon:
 
 Use separate held-out data to measure generalization. Training-set scores
 only measure fit, and neither measures closed-loop task success. To compare
-[reference counts](policy.md#cache-reference-demonstrations), add
+[reference counts](inference.md#cache-reference-demonstrations), add
 `--refs 0 1 2`. Each sampled dataset needs at least three episodes. Drawing
 references consumes random numbers, so the runs need not use identical
-windows even with the same seed.
+windows even with the same seed. To test adaptation instead of open-loop
+fit, see the [matched trial design](policy.md#does-the-reference-help).

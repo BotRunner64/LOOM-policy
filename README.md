@@ -1,52 +1,65 @@
 # LOOM-policy
 
-LOOM predicts where both robot hands should move and how far each gripper
-should open. Given synchronized camera views, arm states and a task instruction,
-it predicts the next **50 frames in one pass** (1.67 seconds at 30 Hz).
+**Can a robot adapt to a new setup by watching one trajectory?** LOOM
+trains one bimanual policy across datasets. At deployment, the weights
+stay fixed. What changes is the reference trajectory.
 
-Suppose the latest observation is frame 120 and the controller has already
-committed to frames 121–123. Pass those three targets to the policy. They
-condition the rest of the prediction, so the controller can keep its queue and
-append just 47 new targets.
+Imagine rotating the overhead camera by 180°. The gripper makes the same
+5 cm approach, but now it moves **left** in the image instead of right.
+The instruction “pick up the cup” tells the robot what to do. A recording
+from the new setup can tell it something else: **how motion in this image
+corresponds to motion of this hand**. The recording need not involve a cup.
 
-| Frame | 120 | 121–123 | 124–170 |
-| --- | --- | --- | --- |
-| Controller | Observe | Keep queued targets | Append new targets |
-| `Policy.act` | Input | `chunk[:3]` unchanged | `chunk[3:]` predicted |
+![The current cup scene and a separate recording of hand motion pass independently through the same reader. Their summaries meet 50 future action slots in one transformer.](docs/policy.svg)
 
-```python
-from loom_policy.policy import Policy
+## Where the reference enters
 
-policy = Policy("runs/rebot/last.pt")
-cameras = ["top", "left_wrist", "right_wrist"]
-chunk = policy.act(states, images, cameras, instruction, prefix_states=queued)
-new_targets = chunk[len(queued):]
-```
+LOOM reads the current episode and each reference with the **same Perceiver
+reader**, separately. It can encode a reference once and reuse it as the
+scene changes. The transformer then sees both sets of summaries together
+with one slot for each future frame. All 50 slots can attend to the reference,
+the current scene and one another before predicting both arms in parallel.
 
-The [Python API](docs/policy.md#prepare-an-observation) takes and returns
-**absolute** poses. Internally, LOOM learns [motion relative to frame 120](docs/policy.md#one-base-for-all-50-targets),
-so the same action representation works across datasets with different world frames.
+The split matters for long recordings. A 32-frame reference with three
+192 × 256 views per frame contains **18,432 image patches**. Just **256 summary tokens**
+reach the transformer. A second reference splits those 256 tokens with the
+first. The current observation keeps its own 256 throughout.
+
+[Follow one prediction through the model](docs/policy.md) ·
+[Use a reference with a frozen checkpoint](docs/inference.md#cache-reference-demonstrations)
+
+## What would count as adaptation?
+
+Keep the policy, task and starting scene fixed. Compare success with no
+reference, a recording from the new camera setup, and a recording of the
+same motion from the old setup. If either recording helps equally, the
+result gives little evidence that the policy used the camera orientation.
+
+**Current status:** the model supports reference conditioning. The
+[shipped training presets](configs/) all use `max_refs=0`. They train the
+observation-only baseline. Whether matching references improve task success
+on familiar or unseen setups is an [open experiment](docs/policy.md#does-the-reference-help).
 
 ## Try it without a robot
 
-From the repository root, create the Python 3.11 environment and run the
-[ReBot integration test](tests/test_train.py). It builds a small model and
-synthetic three-camera dataset on CPU, loads a checkpoint and checks that the
-first three targets survive inference unchanged. No download of training data
-or pretrained weights is needed.
+Run these tests from the repository root on CPU with synthetic episodes:
 
 ```bash
 conda env create -f environment.yml
 conda activate loom-policy
-python -m pytest -q tests/test_train.py::test_rebot_single_absolute_state
+python -m pytest -q tests/test_geometry.py tests/test_model.py -k 'relative or reference'
 ```
+
+The [geometry tests](tests/test_geometry.py) change the world coordinate
+system and check that relative targets stay the same. The [model tests](tests/test_model.py)
+check that references can change a prediction and that cached and freshly
+encoded references give the same result.
 
 ## Train and evaluate
 
-For a full LOOM 2B run, replace `data/packing` with a
-[LOOM-data export](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md).
-This example trains a single-frame policy for one epoch on a CUDA device,
-then measures open-loop error on the same data. It checks fit, not task success.
+For a one-epoch ReBot baseline, replace `data/packing` with a
+[LOOM-data export](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md)
+and use a new output directory. An existing `last.pt` resumes its saved plan.
 
 ```bash
 loom-policy train --config configs/rebot_observation.json \
@@ -54,12 +67,7 @@ loom-policy train --config configs/rebot_observation.json \
 loom-policy eval --checkpoint runs/rebot/last.pt --data data/packing
 ```
 
-**Choose a new output directory for a new experiment.** If `last.pt` exists,
-training resumes its saved plan, even if you supply a different config.
-
-| Goal | Guide |
-| --- | --- |
-| Run a checkpoint | [Observation format](docs/policy.md#prepare-an-observation) · [Queue handling](docs/policy.md#continue-a-queue) · [ReBot server](docs/policy.md#serve-a-rebot-controller) |
-| Train on Packing | [Choose a preset](docs/training.md#choose-a-preset) · [Resume](docs/training.md#resume-a-run) · [Extend](docs/training.md#extend-the-schedule) · [Evaluate](docs/training.md#evaluate-a-checkpoint) |
-| Pretrain across datasets | [Packed video](docs/pretraining.md#match-videos-to-the-export) · [Single node](docs/pretraining.md#launch-on-eight-gpus) · [Check progress](docs/pretraining.md#verify-epoch-coverage) |
-| Understand the model | [Reference demonstrations](docs/policy.md#cache-reference-demonstrations) · [Reader and transformer](docs/policy.md#how-the-model-uses-context) |
+This measures open-loop fit on the training data. For other workflows, see
+[multi-dataset pretraining](docs/pretraining.md), [Packing and resume](docs/training.md),
+[reference sampling](docs/policy.md#how-can-a-reference-become-useful)
+and [ReBot deployment](docs/inference.md#serve-a-rebot-controller).

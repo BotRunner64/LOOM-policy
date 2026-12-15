@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1000 456" width="1000" height="456" role="img" aria-labelledby="title description">
+  <title id="title">Two independent reads, one joint action prediction</title>
+  <desc id="description">The current view shows a cup left of the gripper. An optional reference pairs leftward image motion with positive hand x motion. The same reader encodes each separately. The transformer combines their latents with 50 future slots and predicts both hands together.</desc>
+  <defs>
+    <g id="hand" stroke="currentColor" stroke-width="6" stroke-linejoin="round" fill="none">
+      <path d="M-14 -18 H14 V18 H-14 M14 0 H26"/>
+      <rect x="10" y="-9" width="11" height="18" rx="2" fill="currentColor" stroke="none"/>
+    </g>
+    <path id="down" d="M0 0 V21 M-5 16 L0 22 L5 16" fill="none" stroke="#51647a" stroke-width="2" stroke-linecap="round"/>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; font-size: 17px; fill: #1c3147; text-anchor: middle }
+      .label { font-weight: bold; font-size: 20px }
+      .current { fill: #00695e }
+      .reference { fill: #8b4608 }
+      .action { fill: #41499d }
+      .small { font-size: 15px; fill: #51647a }
+    </style>
+  </defs>
+  <rect width="1000" height="456" rx="12" fill="#f8fafc"/>
+  <text x="180" y="36" class="label current">Current episode</text>
+  <text x="500" y="36" class="label reference">Optional reference</text>
+  <text x="820" y="36" class="label action">Future frames</text>
+
+  <rect x="38" y="55" width="284" height="84" rx="8" fill="#e0f4f0"/>
+  <g stroke="#00695e" stroke-width="4" fill="#fff">
+    <circle cx="142" cy="97" r="8"/>
+    <circle cx="116" cy="97" r="22"/>
+    <circle cx="116" cy="97" r="15" fill="#b1e0d6" stroke="none"/>
+  </g>
+  <use xlink:href="#hand" x="231" y="97" color="#00695e"/>
+  <text x="180" y="164">“Pick up the cup”</text>
+
+  <rect x="358" y="55" width="284" height="84" rx="8" fill="#ffefd9"/>
+  <use xlink:href="#hand" x="423" y="97" color="#8b4608"/>
+  <use xlink:href="#hand" x="567" y="97" color="#8b4608" opacity=".32"/>
+  <path d="M540 97 H464 M473 89 L464 97 L473 105" stroke="#8b4608" stroke-width="3" fill="none"/>
+  <text x="500" y="164">Hand moved +5 cm along x</text>
+
+  <g fill="#e6e8fe" stroke="#8b92dd" stroke-width="1.5">
+    <rect x="678" y="72" width="58" height="50" rx="6"/>
+    <rect x="746" y="72" width="58" height="50" rx="6"/>
+    <rect x="886" y="72" width="76" height="50" rx="6"/>
+  </g>
+  <g font-weight="bold">
+    <text x="707" y="103" class="action">+1</text>
+    <text x="775" y="103" class="action">+2</text>
+    <text x="845" y="101" class="action">···</text>
+    <text x="924" y="103" class="action">+50</text>
+  </g>
+  <text x="820" y="164">One slot per time offset</text>
+
+  <use xlink:href="#down" x="180" y="176"/>
+  <use xlink:href="#down" x="500" y="176"/>
+  <rect x="72" y="205" width="216" height="42" rx="8" fill="white" stroke="#178174" stroke-width="2"/>
+  <rect x="392" y="205" width="216" height="42" rx="8" fill="white" stroke="#af631d" stroke-width="2"/>
+  <text x="180" y="232">Perceiver reader</text>
+  <text x="500" y="232">Perceiver reader</text>
+  <path d="M289 226 H391" stroke="#8591a2" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <text x="340" y="217" class="small">same</text>
+  <text x="340" y="244" class="small">weights</text>
+  <use xlink:href="#down" x="180" y="254"/>
+  <use xlink:href="#down" x="500" y="254"/>
+  <path d="M820 176 V255" fill="none" stroke="#51647a" stroke-width="2"/>
+  <use xlink:href="#down" x="820" y="254"/>
+
+  <path fill="#c4eae2" d="M38 283 H339 V325 H38Z"/>
+  <path fill="#ffdfb5" d="M341 283 H659 V325 H341Z"/>
+  <path fill="#dadeff" d="M661 283 H962 V325 H661Z"/>
+  <g font-weight="bold">
+    <text x="180" y="310" class="current">256 current latents</text>
+    <text x="500" y="310" class="reference">256 cached latents</text>
+    <text x="820" y="310" class="action">50 action slots</text>
+  </g>
+  <rect x="38" y="327" width="924" height="51" fill="#1c3147"/>
+  <text x="500" y="360" class="label" style="fill:white">Shared transformer · full attention across all 562 tokens</text>
+  <use xlink:href="#down" x="500" y="385"/>
+  <text x="500" y="436" class="label">50 targets for both arms and grippers, predicted in parallel</text>
+</svg>

@@ -1,174 +1,177 @@
-# From an observation to a queue of targets
+# How LOOM uses a reference trajectory
 
-[Policy.act](../loom_policy/policy.py) returns one absolute target per future
-frame, starting at the **next** frame. At 30 Hz, all three presets return a
-`[50, 26]` NumPy array. The last observed state is never part of that array.
+A robot slides a box across a table. Later, it needs to pick up a cup.
+The box trajectory gives the wrong answer to “where should the hand go
+next?” It may still answer a useful question: **when the hand moves
+forward, what does that look like in this camera?**
 
-## Prepare an observation
+LOOM gives one policy access to both episodes. The current episode defines
+the task and the starting pose. The other episode is an optional reference.
+The policy learns from recorded motion across datasets. At deployment the
+weights stay fixed; changing the reference changes the information available
+to the policy.
 
-For a [single-frame ReBot checkpoint](training.md#choose-a-preset), supply the
-latest 26 values as `state` and the three synchronized RGB arrays as shown.
-Keep the outer frame dimension even when there is only one observation.
+## Which differences can geometry remove?
 
-```python
-from loom_policy.policy import Policy
+Consider the same 5 cm approach recorded in three ways. The gripper's
+local +x axis points from the wrist toward the working end of the tool.
+Assume the motion is parallel to the image plane.
 
-policy = Policy("runs/rebot/last.pt")
-states = [state]
-images = [[top_rgb, left_wrist_rgb, right_wrist_rgb]]
-cameras = ["top", "left_wrist", "right_wrist"]
-instruction = "Pick up the cup"
-chunk = policy.act(states, images, cameras, instruction)
-assert chunk.shape == (50, 26)
-```
-
-`Policy` defaults to CUDA. Pass `device="cpu"` to load on CPU. The checkpoint
-provides the model dimensions, input convention and normalization statistics.
-
-| Argument | What to supply |
-| --- | --- |
-| `states` | `[frames, 26]` absolute states, oldest first, ending at the current frame. |
-| `images` | `images[frame][camera]` as RGB `uint8` arrays of shape `[height, width, 3]`. Views can differ in size. |
-| `cameras` | Names in the same order as the views in every frame. Match the checkpoint's training views. |
-| `instruction` | A nonempty string. The limit is 256 UTF-8 bytes for ReBot and 640 for pretraining. Longer strings raise an error. |
-
-Use the same layout for observations, queued targets and returned targets.
-Each rotation maps end-effector coordinates into the observation's reference
-frame. Flatten the matrix **by column** with `rotation.reshape(-1, order="F")`.
-
-| Arm | Position in meters | Rotation matrix | Gripper openness |
-| --- | --- | --- | --- |
-| Left | `0:3` | `3:12` | `12` |
-| Right | `13:16` | `16:25` | `25` |
-
-The [data contract](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md)
-uses 0 for closed and 1 for open. The Python wrapper does not clip predictions.
-
-For the **two-frame pretraining preset**, supply frames 110 and 120 for an
-observation at 120, not frames 119 and 120. The wrapper assumes observations
-are already spaced by `obs_stride` (10). Pass the absolute state at frame 100
-as `previous` to encode motion from 100 to 110. If omitted, the first pose is
-compared with itself. Only supply available frames at the start of an episode.
-
-## Continue a queue
-
-At frame 120, a queue containing targets for 121–123 covers the first 100 ms.
-Pass those targets in order, in the same coordinate frame as `states[-1]`.
-The policy uses them to predict the continuation.
-
-```python
-import numpy as np
-
-assert queued.shape == (3, 26)
-chunk = policy.act(states, images, cameras, instruction, prefix_states=queued)
-np.testing.assert_array_equal(chunk[:3], queued)
-new_targets = chunk[3:]
-assert new_targets.shape == (47, 26)
-```
-
-Append only `new_targets`: its first row is for frame 124. Predicting without
-the prefix and discarding three rows would give the right timestamps, but
-the model would not know which three movements the controller will execute.
-
-The Python API accepts a prefix of shape `[d, 26]` up to the full horizon.
-With 50 queued targets it returns a copy without running the model. For
-prediction, stay within the trained range: 0–6 frames for ReBot and 0–4 for
-pretraining. The server enforces a narrower contract.
-
-## Serve a ReBot controller
-
-Use a single-frame checkpoint and a CUDA device. From the repository root,
-replace the path below with the controller's local communication package:
-
-```bash
-python -m pip install /path/to/rebot_control/policy_link -e '.[rebot]'
-loom-policy serve --checkpoint runs/rebot/last.pt --rtc-prefix-steps 3
-```
-
-Wait for `LOOM ready on ws://127.0.0.1:8010` after warmup, then connect
-`rebot policy` on port 8010. Use `--port` to change the listening port.
-The [server](../loom_policy/serve_rebot.py) reads the latest JPEG for each
-of the three cameras, both poses and gripper openings, and the instruction.
-
-The real-time chunking (RTC) prefix defaults to three frames. Choose 1–6
-for the ReBot presets. If the controller sends `action_prefix`, all four
-state streams must have exactly that many targets on the 30 Hz grid starting
-one frame after the observation. The reply includes the entire timestamped
-chunk, including any prefix.
-
-## One base for all 50 targets
-
-The model predicts motion in each hand's coordinate frame at the observation.
-For example, suppose one hand moves 1 cm along its initial x-axis each frame
-without rotating. The first three translation targets are **1, 2 and 3 cm**,
-not 1, 1 and 1 cm. You can reconstruct frame 123 from frame 120 alone.
-
-| Quantity at frame 120 | Base pose | Values per arm |
+| What changes? | Motion in the image | Motion in the hand's coordinates |
 | --- | --- | --- |
-| ReBot observation | Dataset reference frame | xyz + 9 rotation entries + openness |
-| Pretraining observation | Pose at frame 110 | xyz + 6 rotation entries + openness |
-| Each action for frames 121–170 | Pose at frame 120 | xyz + 6 rotation entries + openness |
+| Original recording | Right | +5 cm along x |
+| Express every pose in a different fixed world frame | Right | +5 cm along x |
+| Rotate the camera 180° about its optical axis | Left | +5 cm along x |
 
-For each arm, [`relative`](../loom_policy/geometry.py) computes
-`inverse(base_pose) @ target_pose` and keeps the first two rotation columns.
-A common change of world frame cancels from the transform. Gripper openness
-is always the target value, never a difference. The model predicts 20 values
-for both arms; `compose` reconstructs the rotations and returns 26 absolute
-values. Do not integrate the returned rows again.
+The second row is a bookkeeping problem. For each arm, LOOM expresses a
+target pose relative to a base pose. If a dataset applies the same rigid
+transform `G` to both poses, it cancels:
 
-## Cache reference demonstrations
-
-A prefix commits the controller to specific future targets. A reference is a
-separate demonstration: it supplies context without occupying any action slots.
-
-```python
-demo = dict(states=demo_states, images=demo_images, cameras=cameras,
-            instruction=demo_instruction)
-policy.set_references([demo])
-chunk = policy.act(states, images, cameras, instruction)
-policy.set_references([])
+```text
+inverse(G · base) · (G · target) = inverse(base) · target
 ```
 
-Call `set_references` when demonstrations change. It encodes them once;
-subsequent calls to `act` reuse the encodings until you replace or clear them.
-Weights stay fixed. Each dictionary follows the observation format, including
-optional `previous`.
+This lets datasets keep their own world origins and axes. They still need
+a [common definition of the hand frame](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md).
+The [geometry test](../tests/test_geometry.py) rotates and translates an
+entire trajectory and checks that every relative target stays unchanged.
 
-All shipped presets train **without references**. To train with them, add
-`--set max_refs=2` to a fresh run. Training draws up to two distinct other
-episodes from the same dataset, taking up to 32 observations per reference
-at the configured stride. [Evaluate with and without them](training.md#evaluate-a-checkpoint)
-rather than assuming they improve a checkpoint.
+The third row is a perception problem. Changing pose coordinates cannot
+undo a camera rotation. A reference pairs images with measured hand states,
+so the network can see which image displacement accompanied a known motion.
+A single motion gives evidence about that direction, not a complete camera
+calibration.
 
-## How the model uses context
+## Where the two episodes meet
 
-The [LOOM 2B model](../loom_policy/model.py) runs the same Perceiver reader
-separately on each segment's images, states and instruction bytes. A latent
-is one summary token the reader passes to the transformer. The current
-observation keeps its full allocation. References split a second allocation,
-so adding a third demonstration reduces the detail available per demonstration
-without lengthening the transformer sequence.
+![A shared reader encodes the current episode and an optional reference independently. Only the transformer mixes their latents with the future action slots.](policy.svg)
 
-| Demonstrations | Current latents | Reference latents | Action slots | Transformer tokens |
+### Read each episode separately
+
+A **segment** is a window of synchronized images, arm states and instruction
+text. The [data loader](../loom_policy/data.py) gives each segment its own
+time origin. For example, the last frame of the box recording is offset
+zero in that recording. It does not come ten frames before the cup task.
+
+| Segment | Example offsets at 30 Hz | What a token can describe |
+| --- | --- | --- |
+| Current, two-frame preset | −10, 0 | The cup and the hand's recent motion |
+| Reference, 32 observations | −310, −300, …, 0 | How the hand moved while sliding the box |
+| Future action slots | +1, +2, …, +50 | When each target should be reached in the current episode |
+
+Within a segment, patches and states at the same instant share a frame
+offset. Image tokens also identify the camera and patch location. Text
+tokens carry UTF-8 byte positions. The reader knows the modality and
+whether the segment is current or a reference.
+
+The [Perceiver reader](../loom_policy/model.py) uses learned queries to
+attend to these tokens. Each query produces a summary, or **latent**.
+The same weights process both episodes, but no reader query can attend
+to the other episode. That is why [`set_references`](inference.md#cache-reference-demonstrations)
+can run before the current scene is available.
+
+### Reserve a separate budget for the current scene
+
+Suppose the three views each use a 192 × 256 grid of pixels. With 16 × 16
+patches, one reference contributes `32 × 3 × 12 × 16 = 18,432` image tokens
+before states and text. Passing all of them to every transformer layer
+would make the cost of each prediction depend on the recording length.
+
+Instead, `num_latents` sets two equal budgets. The current segment gets one
+to itself. All references divide the other.
+
+| Reference count | Current | Per reference | Action slots | Tokens entering the transformer |
 | ---: | ---: | ---: | ---: | ---: |
 | 0 | 256 | — | 50 | 306 |
 | 1 | 256 | 256 | 50 | 562 |
 | 2 | 256 | 128 + 128 | 50 | 562 |
 | 3 | 256 | 86 + 85 + 85 | 50 | 562 |
 
-`num_latents` sets each allocation. Before compression, the [image loader](../loom_policy/data.py)
-fits each view to a patch grid near its original aspect ratio. With the
-default 192 × 256 pixel budget and 16 × 16 patches, a 480 × 640 view becomes
-192 × 256 and a portrait 640 × 480 view becomes 256 × 192. Each uses 192 patches.
+The first reference lengthens the sequence. Adding a second cuts the first
+from 256 latents to 128, while the current view keeps all 256. Longer
+recordings still cost more to **encode**, and a fixed summary can lose
+detail. Changing the number of references also changes the allocation, so
+replace the whole reference set when it changes.
 
-For the three-frame queue, the first three slots hold projected, normalized
-actions. The other 47 start with a learned vector. Each slot gets its own
-time offset. The transformer projects the 512-wide sequence to width 2,560
-and processes it in 25 layers with 40 heads each. It predicts all slots in
-parallel. During training, a uniformly sampled prefix leaves at least one
-unknown slot; only unknown slots contribute to the normalized L1 loss.
+### Predict all future poses together
 
-The [default configuration](../loom_policy/config.py) has
-[1,995,094,548 trainable parameters](../tests/test_model.py). Checkpoints
-must include the action prefix projection (`prefix_proj`) even for inference
-without a prefix.
+In [`LoomPolicy.decode`](../loom_policy/model.py), the summaries and 50
+time-stamped action slots enter one full-attention transformer. This is
+the first point where the box trajectory can influence the cup prediction.
+Each slot can attend to every segment and every other slot. The same output
+head reads each slot, producing a `[50, 20]` chunk in one pass.
+
+The [default model](../loom_policy/config.py) projects the reader's 512
+features per token to 2,560 for the transformer. Its 25 layers use 40
+heads each. The [parameter-count test](../tests/test_model.py) checks the
+full model's 1,995,094,548 trainable parameters.
+
+## One base for all 50 targets
+
+The input describes what **just happened**. The output describes where
+each hand should be **relative to now**. At frame 120 the distinction is:
+
+| Quantity | Base pose | Target pose |
+| --- | --- | --- |
+| Relative observation at 110 | Frame 100 | Frame 110 |
+| Relative observation at 120 | Frame 110 | Frame 120 |
+| First action | Frame 120 | Frame 121 |
+| Last action | Frame 120 | Frame 170 |
+
+If a hand moves 1 cm forward per frame without rotating, the first three
+action targets are **1, 2 and 3 cm**. Frame 123 can be reconstructed from
+frame 120 without accumulating errors from the first two predictions.
+
+Each arm contributes three translation values, the first two rotation
+columns and the target gripper openness. Openness is never differenced.
+[`compose`](../loom_policy/geometry.py) reconstructs each rotation and
+applies the predicted transform to the current pose. The [Python API](inference.md)
+therefore returns 26 absolute values per frame.
+
+The multi-dataset preset uses relative observations as in the table.
+The ReBot presets take a single **absolute** observation instead. Their
+action targets still use the same relative representation.
+
+## How can a reference become useful?
+
+Training supervises the **current episode's future measured states**.
+It never asks the model to reproduce the reference. The loss is the mean
+absolute error on normalized actions at unknown future slots. A reference
+is useful to that objective only insofar as it helps predict those targets.
+
+All shipped presets use `max_refs=0`. To exercise the reference path in a
+new [multi-dataset run](pretraining.md#launch-on-eight-gpus), add
+`--set max_refs=2`. The sampler draws a count from 0 through 2 and uses
+distinct other episodes from the same dataset, limited by availability.
+With zero references the policy must act on the current episode alone.
+
+**Same dataset is a proxy for same setup.** The sampler does not verify
+camera placement, robot configuration or task identity. If one dataset
+mixes camera mounts, an episode from the same dataset may give the wrong
+visual cue. If the current scene already reveals the setup, the policy
+may learn to ignore the reference.
+
+## Does the reference help?
+
+Freeze one checkpoint. For each task and initial scene, repeat the trial
+under three conditions. Keep reference length, task and motion comparable
+between the two reference conditions. For the camera example, record the
+same movement from both camera orientations.
+
+| Test setup | No reference | Matching reference | Mismatched reference |
+| --- | --- | --- | --- |
+| Seen during training | Baseline on new episodes | Another episode in this setup | Same motion in a different setup |
+| Held out from training | Direct transfer | Another episode in the held-out setup | Same motion in a different setup |
+
+Measure **closed-loop task success** separately for each row. Keep test
+episodes and reference episodes distinct, and exclude both from training.
+
+- **Matching vs. none:** does a relevant recording improve success over the
+  same policy acting alone?
+- **Matching vs. mismatched:** does the setup matter, or does any extra
+  trajectory help? A gap here alone could mean that a mismatch hurts.
+
+The [model tests](../tests/test_model.py) verify that reference inputs can
+change outputs and that caching preserves the computation. [Offline evaluation](training.md#evaluate-a-checkpoint)
+measures prediction errors on sampled windows. Neither establishes a gain
+in closed-loop success or implements the matched trial above.
