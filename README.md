@@ -40,6 +40,13 @@ result gives little evidence that the policy used the camera orientation.
 observation-only baseline. Whether matching references improve task success
 on familiar or unseen setups is an [open experiment](docs/policy.md#does-the-reference-help).
 
+## How much task data does LOOM need?
+
+Can LOOM reach the same task success rate with fewer demonstrations?
+The [proposed pretraining study](docs/pretraining-study.md) compares
+transferring Gemma 4's vision encoder alone with transferring both the
+encoder and the backbone.
+
 ## Try it without a robot
 
 Run these tests from the repository root on CPU with synthetic episodes:

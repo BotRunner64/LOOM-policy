@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="436" viewBox="0 0 1120 436" role="img" aria-labelledby="title desc">
+  <title id="title">Does vision–language pretraining improve post-training data efficiency?</title>
+  <desc id="desc">Compare LOOM, LOOM with the pretrained Gemma 4 vision encoder on current observations, and the same variant with the Gemma 4 backbone. The comparison asks how many task demonstrations each needs to reach the same success rate.</desc>
+  <style>
+    text { font-family:'Liberation Sans',Arial,sans-serif; font-size:20px; fill:#233046 }
+    .title { font-size:30px; font-weight:700; letter-spacing:-.4px }
+    .center { text-anchor:middle }
+    .small { font-size:18px; fill:#556274 }
+    .strong { font-weight:700 }
+    .native { fill:#f6f8fb; stroke:#a7b3c2; stroke-width:1.35 }
+    .gemma { fill:#ddf3ed; stroke:#278572; stroke-width:1.65 }
+    .transfer { fill:#086a59; font-weight:700 }
+    .brace { stroke:#788698; stroke-width:1.6; fill:none; stroke-linecap:round }
+  </style>
+  <defs>
+    <g id="vision">
+      <rect width="240" height="58" rx="6" class="gemma"/>
+      <text x="120" y="36" class="center transfer">Gemma 4</text>
+    </g>
+    <g id="backbone">
+      <rect width="202" height="58" rx="6" class="native"/>
+      <text x="101" y="36" class="center">LOOM</text>
+    </g>
+    <path id="brace" class="brace" d="M0 0 Q10 0 10 12 V23 Q10 36 23 36 Q10 36 10 49 V60 Q10 72 0 72"/>
+  </defs>
+  <rect width="1120" height="436" fill="white"/>
+  <text x="30" y="46" class="title">Does vision–language pretraining improve post-training data efficiency?</text>
+  <text x="31" y="82" fill="#536074">Compare the number of task demonstrations each policy needs to reach the same success rate.</text>
+  <path d="M30 110H1090" stroke="#d2dae1" stroke-width="1.4"/>
+  <text x="31" y="149" class="small">Policy</text>
+  <text x="316" y="149" class="center small">Current image encoder</text>
+  <text x="565" y="149" class="center small">Policy backbone</text>
+  <text x="31" y="208" class="strong">LOOM</text>
+  <text x="31" y="295" class="strong">Vision only</text>
+  <text x="31" y="369" class="strong">Vision +</text>
+  <text x="31" y="392" class="strong">backbone</text>
+  <rect x="196" y="172" width="240" height="58" rx="6" class="native"/>
+  <text x="316" y="208" class="center">Patch embedding only</text>
+  <use xlink:href="#vision" x="196" y="259"/>
+  <use xlink:href="#vision" x="196" y="346"/>
+  <use xlink:href="#backbone" x="464" y="172"/>
+  <use xlink:href="#backbone" x="464" y="259"/>
+  <rect x="464" y="346" width="202" height="58" rx="6" class="gemma"/>
+  <text x="565" y="382" class="center transfer">Gemma 4</text>
+  <use xlink:href="#brace" x="682" y="208"/>
+  <text x="726" y="237">Does adding the pretrained</text>
+  <text x="726" y="263"><tspan class="transfer">vision encoder</tspan> help?</text>
+  <use xlink:href="#brace" x="682" y="296"/>
+  <text x="726" y="325">Does adding the pretrained</text>
+  <text x="726" y="351"><tspan class="transfer">backbone</tspan> help further?</text>
+</svg>
