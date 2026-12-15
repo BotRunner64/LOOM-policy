@@ -1,78 +1,156 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1000 456" width="1000" height="456" role="img" aria-labelledby="title description">
-  <title id="title">Two independent reads, one joint action prediction</title>
-  <desc id="description">The current view shows a cup left of the gripper. An optional reference pairs leftward image motion with positive hand x motion. The same reader encodes each separately. The transformer combines their latents with 50 future slots and predicts both hands together.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1190" height="500" viewBox="0 0 1190 500" role="img" aria-labelledby="title description">
+  <title id="title">How a reference trajectory enters LOOM's action prediction</title>
+  <desc id="description">A shared reader independently encodes a live view of a cup and an optional reference showing the hand moving. The transformer mixes 256 current latents, 256 reference latents and 50 future action slots. The lines highlight the inputs available to one slot. Only the action slots are read out.</desc>
+  <style>
+    text { font-family: 'Liberation Sans', Arial, sans-serif; font-size: 20px; fill:#303846; text-anchor:middle }
+    .label { font-weight:700; font-size:21px }
+    .note { fill:#515c6b; font-size:18px }
+    .live { fill:#ab493d }
+    .demo { fill:#206493 }
+    .future { fill:#614ca3 }
+    .salmon { fill:#f8d4cb; stroke:#ce7362 }
+    .blue { fill:#c8e5f6; stroke:#589aca }
+    .lilac { fill:#e1daf6; stroke:#9080c5 }
+    .flow { stroke:#46505d; stroke-width:1.65; fill:none; marker-end:url(#end) }
+    .matrix { stroke-width:1.45; stroke-linejoin:round }
+  </style>
   <defs>
-    <g id="hand" stroke="currentColor" stroke-width="6" stroke-linejoin="round" fill="none">
-      <path d="M-14 -18 H14 V18 H-14 M14 0 H26"/>
-      <rect x="10" y="-9" width="11" height="18" rx="2" fill="currentColor" stroke="none"/>
+    <marker id="end" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 L2.5 5Z" fill="#46505d"/>
+    </marker>
+    <path id="rays" d="M0 10 L140 250 M0 30 L140 250 M0 50 L140 250 M0 70 L140 250 M0 90 L140 250 M0 110 L140 250 M0 130 L140 250 M0 150 L140 250 M0 170 L140 250 M0 190 L140 250 M0 210 L140 250 M0 230 L140 250 M0 250 L140 250 M0 270 L140 250 M0 290 L140 250" fill="none"/>
+    <g id="gripper" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linejoin="round">
+      <path d="M-18 -16 H10 V16 H-18 M15 0 H31"/>
+      <rect x="6" y="-9" width="12" height="18" rx="2" fill="currentColor" stroke="none"/>
     </g>
-    <path id="down" d="M0 0 V21 M-5 16 L0 22 L5 16" fill="none" stroke="#51647a" stroke-width="2" stroke-linecap="round"/>
-    <style>
-      text { font-family: "DejaVu Sans", sans-serif; font-size: 17px; fill: #1c3147; text-anchor: middle }
-      .label { font-weight: bold; font-size: 20px }
-      .current { fill: #00695e }
-      .reference { fill: #8b4608 }
-      .action { fill: #41499d }
-      .small { font-size: 15px; fill: #51647a }
-    </style>
+    <g id="reader">
+      <rect x="-65" y="-35" width="130" height="70" rx="8" fill="#fff" stroke="#485160" stroke-width="1.6"/>
+      <text y="-5">Perceiver</text>
+      <text y="19">reader</text>
+    </g>
+    <g id="latents" class="matrix">
+      <rect width="80" height="80" rx="4"/>
+      <path d="M16 0V80 M32 0V80 M48 0V80 M64 0V80 M0 20H80 M0 40H80 M0 60H80" fill="none"/>
+    </g>
+    <g id="slots" class="matrix">
+      <rect width="80" height="40" rx="4"/>
+      <path d="M16 0V40 M32 0V40 M48 0V40 M64 0V40 M0 20H80" fill="none"/>
+    </g>
+    <g id="sequence" class="matrix">
+      <rect width="25" height="120" rx="4" class="salmon"/>
+      <path d="M0 20H25 M0 40H25 M0 60H25 M0 80H25 M0 100H25" class="salmon"/>
+      <rect width="25" y="120" height="120" rx="4" class="blue"/>
+      <path d="M0 140H25 M0 160H25 M0 180H25 M0 200H25 M0 220H25" class="blue"/>
+      <rect width="25" y="240" height="60" rx="4" class="lilac"/>
+      <path d="M0 260H25 M0 280H25" class="lilac"/>
+    </g>
+    <g id="arm">
+      <rect width="72" height="18" rx="3" class="lilac"/>
+      <path d="M12 0V18 M24 0V18 M36 0V18 M48 0V18 M60 0V18" class="lilac"/>
+    </g>
+    <g id="pair" stroke-width="1.3">
+      <use xlink:href="#arm"/>
+      <use xlink:href="#arm" x="80"/>
+    </g>
   </defs>
-  <rect width="1000" height="456" rx="12" fill="#f8fafc"/>
-  <text x="180" y="36" class="label current">Current episode</text>
-  <text x="500" y="36" class="label reference">Optional reference</text>
-  <text x="820" y="36" class="label action">Future frames</text>
+  <rect width="1190" height="500" fill="#fff"/>
 
-  <rect x="38" y="55" width="284" height="84" rx="8" fill="#e0f4f0"/>
-  <g stroke="#00695e" stroke-width="4" fill="#fff">
-    <circle cx="142" cy="97" r="8"/>
-    <circle cx="116" cy="97" r="22"/>
-    <circle cx="116" cy="97" r="15" fill="#b1e0d6" stroke="none"/>
+  <text x="119" y="41" class="label live">Current episode</text>
+  <rect x="31" y="57" width="176" height="74" rx="6" fill="#fdf2ee" stroke="#ecafa2"/>
+  <g stroke="#ab493d" stroke-width="3.2" fill="white">
+    <circle cx="93" cy="94" r="7"/>
+    <circle cx="72" cy="94" r="17"/>
+    <circle cx="72" cy="94" r="11.5" fill="#f5c3b4" stroke="none"/>
   </g>
-  <use xlink:href="#hand" x="231" y="97" color="#00695e"/>
-  <text x="180" y="164">“Pick up the cup”</text>
+  <use xlink:href="#gripper" x="154" y="94" color="#ab493d"/>
+  <text x="119" y="156" class="note">“Pick up the cup”</text>
+  <path d="M215 94H248" class="flow"/>
+  <use xlink:href="#reader" x="320" y="94"/>
+  <path d="M392 94H434" class="flow"/>
+  <use xlink:href="#latents" x="442" y="54" class="salmon"/>
+  <text x="482" y="156" class="note live">256 latents</text>
 
-  <rect x="358" y="55" width="284" height="84" rx="8" fill="#ffefd9"/>
-  <use xlink:href="#hand" x="423" y="97" color="#8b4608"/>
-  <use xlink:href="#hand" x="567" y="97" color="#8b4608" opacity=".32"/>
-  <path d="M540 97 H464 M473 89 L464 97 L473 105" stroke="#8b4608" stroke-width="3" fill="none"/>
-  <text x="500" y="164">Hand moved +5 cm along x</text>
+  <path d="M320 130V162 M320 197V230" fill="none" stroke="#828c98" stroke-dasharray="4 4" stroke-width="1.6"/>
+  <text x="320" y="186" class="note">shared weights</text>
 
-  <g fill="#e6e8fe" stroke="#8b92dd" stroke-width="1.5">
-    <rect x="678" y="72" width="58" height="50" rx="6"/>
-    <rect x="746" y="72" width="58" height="50" rx="6"/>
-    <rect x="886" y="72" width="76" height="50" rx="6"/>
+  <text x="119" y="213" class="label demo">Optional reference</text>
+  <rect x="31" y="229" width="176" height="74" rx="6" fill="#eff8fd" stroke="#93c6e1"/>
+  <use xlink:href="#gripper" x="65" y="266" color="#206493"/>
+  <use xlink:href="#gripper" x="164" y="266" color="#206493" opacity=".36"/>
+  <path d="M142 266H103 M110 259L103 266L110 273" fill="none" stroke="#206493" stroke-width="2.2"/>
+  <text x="119" y="328" class="note">+5 cm along hand x</text>
+  <path d="M215 266H248" class="flow"/>
+  <use xlink:href="#reader" x="320" y="266"/>
+  <path d="M392 266H434" class="flow"/>
+  <use xlink:href="#latents" x="442" y="226" class="blue"/>
+  <text x="482" y="328" class="note demo">256 cached latents</text>
+
+  <text x="119" y="408" class="label future">50 action slots</text>
+  <text x="119" y="433" class="note">One per future frame</text>
+  <g class="lilac" stroke-width="1.3">
+    <rect x="241" y="393" width="41" height="36" rx="5"/>
+    <rect x="289" y="393" width="41" height="36" rx="5"/>
+    <rect x="367" y="393" width="48" height="36" rx="5"/>
   </g>
-  <g font-weight="bold">
-    <text x="707" y="103" class="action">+1</text>
-    <text x="775" y="103" class="action">+2</text>
-    <text x="845" y="101" class="action">···</text>
-    <text x="924" y="103" class="action">+50</text>
-  </g>
-  <text x="820" y="164">One slot per time offset</text>
+  <text x="261" y="418" class="future">+1</text>
+  <text x="309" y="418" class="future">+2</text>
+  <text x="349" y="416" class="future">···</text>
+  <text x="391" y="418" class="future">+50</text>
+  <path d="M421 411H440" class="flow"/>
+  <use xlink:href="#slots" x="447" y="391" class="lilac"/>
 
-  <use xlink:href="#down" x="180" y="176"/>
-  <use xlink:href="#down" x="500" y="176"/>
-  <rect x="72" y="205" width="216" height="42" rx="8" fill="white" stroke="#178174" stroke-width="2"/>
-  <rect x="392" y="205" width="216" height="42" rx="8" fill="white" stroke="#af631d" stroke-width="2"/>
-  <text x="180" y="232">Perceiver reader</text>
-  <text x="500" y="232">Perceiver reader</text>
-  <path d="M289 226 H391" stroke="#8591a2" stroke-width="1.5" stroke-dasharray="4 4"/>
-  <text x="340" y="217" class="small">same</text>
-  <text x="340" y="244" class="small">weights</text>
-  <use xlink:href="#down" x="180" y="254"/>
-  <use xlink:href="#down" x="500" y="254"/>
-  <path d="M820 176 V255" fill="none" stroke="#51647a" stroke-width="2"/>
-  <use xlink:href="#down" x="820" y="254"/>
+  <path d="M530 94C582 94 565 140 624 140" class="flow"/>
+  <path d="M530 266C568 266 581 260 624 260" class="flow"/>
+  <path d="M535 411C590 411 570 350 624 350" class="flow"/>
 
-  <path fill="#c4eae2" d="M38 283 H339 V325 H38Z"/>
-  <path fill="#ffdfb5" d="M341 283 H659 V325 H341Z"/>
-  <path fill="#dadeff" d="M661 283 H962 V325 H661Z"/>
-  <g font-weight="bold">
-    <text x="180" y="310" class="current">256 current latents</text>
-    <text x="500" y="310" class="reference">256 cached latents</text>
-    <text x="820" y="310" class="action">50 action slots</text>
+  <text x="727" y="41" class="label">Transformer × 25</text>
+  <rect x="608" y="59" width="238" height="342" rx="9" stroke="#919aa6" stroke-width="1.6" stroke-dasharray="6 5" fill="none"/>
+  <g transform="translate(657 80)" fill="none">
+      <g stroke="#9eabb9" stroke-width=".75" stroke-opacity=".18">
+        <use xlink:href="#rays" transform="skewY(-59.744)"/>
+        <use xlink:href="#rays" transform="skewY(-57.529)"/>
+        <use xlink:href="#rays" transform="skewY(-55.008)"/>
+        <use xlink:href="#rays" transform="skewY(-52.125)"/>
+        <use xlink:href="#rays" transform="skewY(-48.814)"/>
+        <use xlink:href="#rays" transform="skewY(-45.000)"/>
+        <use xlink:href="#rays" transform="skewY(-40.601)"/>
+        <use xlink:href="#rays" transform="skewY(-35.538)"/>
+        <use xlink:href="#rays" transform="skewY(-29.745)"/>
+        <use xlink:href="#rays" transform="skewY(-23.199)"/>
+        <use xlink:href="#rays" transform="skewY(-15.945)"/>
+        <use xlink:href="#rays" transform="skewY(-8.130)"/>
+        <use xlink:href="#rays" transform="skewY(0.000)"/>
+        <use xlink:href="#rays" transform="skewY(8.130)"/>
+        <use xlink:href="#rays" transform="skewY(15.945)"/>
+      </g>
+      <use xlink:href="#rays" stroke="#7966b2" stroke-width="1.6"/>
   </g>
-  <rect x="38" y="327" width="924" height="51" fill="#1c3147"/>
-  <text x="500" y="360" class="label" style="fill:white">Shared transformer · full attention across all 562 tokens</text>
-  <use xlink:href="#down" x="500" y="385"/>
-  <text x="500" y="436" class="label">50 targets for both arms and grippers, predicted in parallel</text>
+  <use xlink:href="#sequence" x="632" y="80"/>
+  <use xlink:href="#sequence" x="797" y="80"/>
+  <rect x="797" y="320" width="25" height="20" rx="2" fill="#8065ba" stroke="#56438a" stroke-width="1.8"/>
+  <text x="727" y="430">Full self-attention</text>
+  <text x="727" y="454" class="note">562 tokens with a reference</text>
+
+  <g style="text-anchor:start">
+    <text x="892" y="97" style="text-anchor:start" class="label future">One action slot</text>
+    <text x="892" y="126" style="text-anchor:start">can attend to the</text>
+    <text x="892" y="152" style="text-anchor:start" class="live">current episode,</text>
+    <text x="892" y="178" style="text-anchor:start" class="demo">the reference,</text>
+    <text x="892" y="204" style="text-anchor:start" class="future">and every action slot.</text>
+  </g>
+  <path d="M883 214C857 233 885 312 827 327" fill="none" stroke="#8674bc" stroke-width="1.4"/>
+  <circle cx="827" cy="327" r="3.4" fill="#7053aa"/>
+  <path d="M826 350H943" class="flow"/>
+  <text x="896" y="338" class="note">MLP</text>
+  <text x="1034" y="290" class="note">Left</text>
+  <text x="1114" y="290" class="note">Right</text>
+  <use xlink:href="#pair" x="998" y="302"/>
+  <use xlink:href="#pair" x="998" y="327"/>
+  <text x="1074" y="361" class="note">···</text>
+  <use xlink:href="#pair" x="998" y="368"/>
+  <text x="986" y="317" style="text-anchor:end" class="note future">+1</text>
+  <text x="986" y="342" style="text-anchor:end" class="note future">+2</text>
+  <text x="986" y="383" style="text-anchor:end" class="note future">+50</text>
+  <text x="1051" y="430" class="label future">50 bimanual targets</text>
+  <text x="1051" y="454" class="note">Predicted in parallel</text>
 </svg>
