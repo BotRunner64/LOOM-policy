@@ -43,9 +43,9 @@ on familiar or unseen setups is an [open experiment](docs/policy.md#does-the-ref
 ## How much task data does LOOM need?
 
 Can LOOM reach the same task success rate with fewer demonstrations?
-The [proposed pretraining study](docs/pretraining-study.md) compares
-transferring Gemma 4's vision encoder alone with transferring both the
-encoder and the backbone.
+The [Gemma 4 E2B study](docs/pretraining-study.md) compares three training
+presets. Start with LOOM, transfer the vision encoder alone, then transfer
+the backbone as well. [Trace the tensor shapes through both variants](docs/pretraining-study.md#what-gets-transferred).
 
 ## Try it without a robot
 

@@ -12,8 +12,8 @@ from loom_policy.model import LoomPolicy
 
 
 def load_model(checkpoint, device):
-    state = torch.load(checkpoint, map_location='cpu', weights_only=True)
-    model = LoomPolicy(Config.from_checkpoint(state['config']))
+    state = torch.load(checkpoint, map_location='cpu', weights_only=True, mmap=True)
+    model = LoomPolicy(Config.from_checkpoint(state['config']), load_gemma=False)
     model.load_state_dict(state['model'])
     return model.to(device).eval()
 

@@ -17,6 +17,8 @@ class Config:
     max_text_bytes: int = 256        # longer instructions are an error, never truncated
 
     # Model.
+    variant: str = 'loom'
+    gemma_weights: str | None = 'google/gemma-4-E2B'  # Hub ID, local safetensors or null for random init
     patch: int = 16
     dim: int = 512
     heads: int = 8
@@ -46,6 +48,12 @@ class Config:
 
     def __post_init__(self):
         self.image_size = tuple(self.image_size)
+        if self.variant not in ('loom', 'gemma_vision', 'gemma_vision_backbone'):
+            raise ValueError(f'Unknown model variant: {self.variant}')
+        if self.variant != 'loom' and self.patch != 16:
+            raise ValueError('Gemma 4 E2B requires patch=16')
+        if self.gemma_weights is not None and (not isinstance(self.gemma_weights, str) or not self.gemma_weights):
+            raise ValueError('gemma_weights must be a Hub ID, local path or null')
         if any(type(n) is not int or n < 1 for n in (self.batch_size, self.global_batch_size, self.epochs)):
             raise ValueError('batch sizes and epochs must be positive integers')
         if not (self.warmup_epochs >= 0 and self.decay_epochs > 0

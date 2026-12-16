@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="935" viewBox="0 0 1120 935" role="img" aria-labelledby="title desc">
+  <title id="title">Two backbones, one action interface</title>
+  <desc id="desc">The same 256 scene latents and 50 action slots go to one of two backbones. LOOM uses 25 blocks of width 2560. Gemma 4 E2B takes continuous embeddings of width 1536 through 35 layers. Both predict 50 relative 20D actions, which Policy.act converts to 26D absolute targets.</desc>
+  <defs>
+    <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#526984"/></marker>
+  </defs>
+  <style>
+    text {font:20px 'Liberation Sans',Arial,sans-serif;fill:#20334d}
+    .title {font-size:33px;font-weight:bold;letter-spacing:-.5px}
+    .small {font-size:18px;fill:#455b73}
+    .label {font-size:16px;font-weight:bold;letter-spacing:1.6px;fill:#435e83}
+    .strong {font-size:22px;font-weight:bold}
+    .shape {font:bold 20px 'Liberation Mono',monospace}
+    .code {font:18px 'Liberation Mono',monospace}
+    .green {fill:#086454}
+    .box {fill:#f6f8fc;stroke:#aebed2;stroke-width:1.6}
+    .gemma {fill:#e1f5ed;stroke:#23856e;stroke-width:1.7}
+    .wire {stroke:#526984;stroke-width:2;fill:none;marker-end:url(#tip)}
+    .join {stroke:#526984;stroke-width:2;fill:none}
+  </style>
+  <rect width="1120" height="935" fill="white"/>
+  <text x="32" y="37" class="label">02   /   LOOM POLICY     •     DECODE</text>
+  <text x="32" y="80" class="title">Two backbones, one action interface</text>
+  <text x="32" y="112" class="small">One sample, no references  ·  Both variants predict all 50 steps in parallel</text>
+  <g text-anchor="middle">
+    <rect x="32" y="141" width="508" height="107" rx="9" fill="#edf2fe" stroke="#93aade"/>
+    <text x="286" y="174" class="strong">256 scene latents</text>
+    <text x="286" y="206">Add latent position and segment kind</text>
+    <text x="286" y="233" class="small">512 channels per latent</text>
+    <rect x="580" y="141" width="508" height="107" rx="9" fill="#fff3df" stroke="#d7a15a"/>
+    <text x="834" y="174" class="strong">50 action slots</text>
+    <text x="834" y="206">Learned slot or projected prefix action (20 → 512)</text>
+    <text x="834" y="233" class="small">Add frame offsets +1 to +50</text>
+    <path d="M286 248V276" class="wire"/>
+    <path d="M1002 248V276" class="wire"/>
+    <rect x="32" y="279" width="1056" height="54" rx="7" fill="#284c88"/>
+    <path d="M915 279H1081Q1088 279 1088 286V326Q1088 333 1081 333H915Z" fill="#ffce84"/>
+    <text x="473" y="313" class="shape" style="fill:white">256 × 512</text>
+    <text x="1002" y="313" class="shape">50 × 512</text>
+    <text x="560" y="364">Concatenate along the token axis   →   <tspan class="shape">306 × 512</tspan></text>
+    <path d="M560 377V392H286V410" class="wire"/>
+    <path d="M560 392H834V410" class="wire"/>
+
+    <text x="286" y="439" class="strong">A   ·   Vision only</text>
+    <text x="834" y="439" class="strong green">B   ·   Vision + backbone</text>
+    <text x="286" y="471" class="code">trunk_in   512 → 2560</text>
+    <text x="834" y="471" class="code">trunk_in   512 → 1536</text>
+    <path d="M286 483V505" class="wire"/>
+    <path d="M834 483V505" class="wire"/>
+    <rect x="32" y="508" width="508" height="151" rx="9" class="box"/>
+    <text x="286" y="542" class="strong">LOOM transformer  ·  25 blocks</text>
+    <text x="286" y="576" class="code">x   [306, 2560]</text>
+    <text x="286" y="610">40 heads with full bidirectional attention</text>
+    <text x="286" y="640" class="small">Pre-LayerNorm, self-attention and MLP</text>
+    <rect x="580" y="508" width="508" height="151" rx="9" class="gemma"/>
+    <text x="834" y="542" class="strong green">Gemma 4 E2B  ·  35 layers</text>
+    <text x="834" y="576" class="code green">inputs_embeds   [306, 1536]</text>
+    <text x="834" y="610">Full bidirectional attention in every layer</text>
+    <text x="834" y="640" class="small">RoPE, shared KV and per-layer input projections</text>
+    <path d="M286 659V688" class="wire"/>
+    <path d="M834 659V688" class="wire"/>
+    <rect x="32" y="691" width="508" height="84" rx="8" class="box"/>
+    <text x="286" y="724">Last 50 tokens → LayerNorm → action MLP</text>
+    <text x="286" y="757" class="shape">50 × 2560 → 50 × 20</text>
+    <rect x="580" y="691" width="508" height="84" rx="8" class="box"/>
+    <text x="834" y="724">Final RMSNorm → last 50 tokens → action MLP</text>
+    <text x="834" y="757" class="shape">50 × 1536 → 50 × 20</text>
+    <path d="M286 775V796H834V775" class="join"/>
+    <path d="M560 796V820" class="wire"/>
+    <rect x="32" y="823" width="1056" height="86" rx="8" fill="#eef3fb" stroke="#9eb3d3"/>
+    <text x="560" y="858" class="strong">Denormalize  →  50 × 20 relative actions</text>
+    <text x="560" y="890"><tspan class="code">Policy.act()</tspan>  composes with the current state and preserves the prefix  →  <tspan class="shape">50 × 26</tspan> absolute targets</text>
+  </g>
+</svg>

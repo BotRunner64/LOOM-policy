@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="770" viewBox="0 0 1120 770" role="img" aria-labelledby="title desc">
+  <title id="title">Both variants use the same observation encoder</title>
+  <desc id="desc">In this one-frame example each of three cameras yields 192 pre-pooling Gemma features. LOOM projects them from 768 to 512 channels, adds one state and twelve instruction tokens, then reads the 589 tokens with 256 Perceiver queries.</desc>
+  <defs>
+    <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#526984"/></marker>
+    <pattern id="grid" width="5" height="5" patternUnits="userSpaceOnUse"><rect width="5" height="5" fill="#b9e4da" stroke="white" stroke-width="1"/></pattern>
+  </defs>
+  <style>
+    text {font:20px 'Liberation Sans',Arial,sans-serif;fill:#20334d}
+    .title {font-size:33px;font-weight:bold;letter-spacing:-.5px}
+    .small {font-size:18px;fill:#455b73}
+    .label {font-size:16px;font-weight:bold;letter-spacing:1.6px;fill:#435e83}
+    .strong {font-size:22px;font-weight:bold}
+    .shape {font: bold 20px 'Liberation Mono',monospace}
+    .green {fill:#086454}
+    .box {fill:#f6f8fc;stroke:#aebed2;stroke-width:1.6}
+    .gemma {fill:#e1f5ed;stroke:#23856e;stroke-width:1.7}
+    .wire {stroke:#526984;stroke-width:2;fill:none;marker-end:url(#tip)}
+  </style>
+  <rect width="1120" height="770" fill="white"/>
+  <text x="32" y="37" class="label">01   /   LOOM POLICY     •     ENCODE</text>
+  <text x="32" y="80" class="title">How three camera views become 256 latents</text>
+  <text x="32" y="112" class="small">Both ReBot presets  ·  One sample, one frame, no references  ·  Shapes omit the batch dimension</text>
+  <g text-anchor="middle">
+    <rect x="32" y="143" width="320" height="161" rx="9" class="box"/>
+    <g transform="translate(55 189)">
+      <rect x="0" y="0" width="80" height="60" fill="url(#grid)"/>
+      <rect x="0" y="0" width="80" height="60" fill="none" stroke="#419785"/>
+    </g>
+    <text x="192" y="174" class="strong">3 RGB views</text>
+    <text x="232" y="207">192 × 256 px</text>
+    <text x="232" y="237">16 × 16 px patches</text>
+    <text x="192" y="281" class="small">12 rows × 16 columns per view</text>
+    <path class="wire" d="M352 224H393"/>
+    <rect x="396" y="143" width="340" height="161" rx="9" class="gemma"/>
+    <text x="566" y="174" class="strong green">Gemma 4 E2B vision</text>
+    <text x="566" y="207">RGB / 255 and (x, y) indices</text>
+    <text x="566" y="237">Patch embedder → 16 layers</text>
+    <text x="566" y="281" class="shape green">192 × 768 per view</text>
+    <path class="wire" d="M736 224H777"/>
+    <rect x="780" y="143" width="308" height="161" rx="9" class="box"/>
+    <text x="934" y="174" class="strong">Vision adapter</text>
+    <text x="934" y="207">Take features before pooling</text>
+    <text x="934" y="237">LayerNorm → Linear</text>
+    <text x="934" y="281" class="shape">768 → 512</text>
+
+    <path class="wire" d="M934 304V347"/>
+    <rect x="32" y="350" width="320" height="124" rx="9" class="box"/>
+    <text x="192" y="382" class="strong">“pick the cup”</text>
+    <text x="192" y="415">UTF-8 bytes + positions</text>
+    <text x="192" y="453" class="shape">12 × 512</text>
+    <rect x="396" y="350" width="340" height="124" rx="9" class="box"/>
+    <text x="566" y="382" class="strong">26D absolute state</text>
+    <text x="566" y="415">Normalize → two-layer MLP</text>
+    <text x="566" y="453" class="shape">1 × 512</text>
+    <rect x="780" y="350" width="308" height="124" rx="9" class="box"/>
+    <text x="934" y="382" class="strong">3 × 192 image tokens</text>
+    <text x="934" y="415">Add camera embeddings</text>
+    <text x="934" y="453" class="shape">576 × 512</text>
+    <path class="wire" d="M192 474V507"/>
+    <path class="wire" d="M566 474V507"/>
+    <path class="wire" d="M934 474V507"/>
+    <rect x="32" y="510" width="1056" height="64" rx="8" fill="#eef3fb" stroke="#9eb3d3"/>
+    <text x="560" y="549">Add frame offset, modality and segment kind    ·    Concatenate tokens    →    <tspan class="shape">589 × 512</tspan></text>
+    <path class="wire" d="M566 574V628"/>
+    <text x="630" y="606" class="small">keys, values</text>
+
+    <rect x="32" y="631" width="253" height="108" rx="8" fill="#edf2fe" stroke="#93aade"/>
+    <text x="158" y="674" class="strong">Learned queries</text>
+    <text x="158" y="711" class="shape">256 × 512</text>
+    <path class="wire" d="M285 685H332"/>
+    <rect x="335" y="631" width="450" height="108" rx="8" class="box"/>
+    <text x="560" y="664" class="strong">LOOM Perceiver reader</text>
+    <text x="560" y="696">2 × (1 cross-attention + 2 self-attention)</text>
+    <text x="560" y="723" class="small">Final LayerNorm</text>
+    <path class="wire" d="M785 685H832"/>
+    <rect x="835" y="631" width="253" height="108" rx="8" fill="#284c88"/>
+    <text x="961" y="674" class="strong" style="fill:white">Scene latents</text>
+    <text x="961" y="711" class="shape" style="fill:white">256 × 512</text>
+  </g>
+</svg>

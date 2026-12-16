@@ -76,6 +76,31 @@ def lr_multiplier(config, step, layout):
     return 0.5 * (1 - math.cos(math.pi * remaining))
 
 
+@torch.no_grad()
+def initialize_from_pretrained(model, path):
+    checkpoint = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+    source = checkpoint['model']
+    source_config = Config.from_checkpoint(checkpoint['config'])
+    if source_config.variant != model.config.variant:
+        raise ValueError(f'Cannot initialize {model.config.variant} from {source_config.variant}')
+    # The new run owns its normalization buffers and optimizer.
+    fresh = []
+    for name, parameter in model.state_dict().items():
+        if name in ('input_center', 'input_scale', 'action_center', 'action_scale'):
+            continue
+        weight = source[name]
+        if name == 'state.0.weight' and source_config.absolute_state != model.config.absolute_state:
+            fresh.append(name)
+            continue
+        if name == 'byte_position.weight':
+            weight = weight[:parameter.shape[0]]
+        if weight.shape != parameter.shape:
+            raise ValueError(f'{name}: pretrained {tuple(weight.shape)}, expected {tuple(parameter.shape)}')
+        parameter.copy_(weight)
+    print(f'Initialized from {path} (source step {checkpoint.get("step")}); '
+          f'fresh parameters: {fresh}', flush=True)
+
+
 def main(argv=None, *, prog=None):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('--data', nargs='+', required=True, help='dataset roots or folders of them')
@@ -83,6 +108,7 @@ def main(argv=None, *, prog=None):
     parser.add_argument('--packed', type=Path, help='packed export folder (loom-data pack) to read videos from; '
                         'it must hold <source>/<layout> for every dataset')
     parser.add_argument('--config', help='JSON config file')
+    parser.add_argument('--init-from', type=Path, help='initialize a fresh run from pretrained weights')
     parser.add_argument('--micro-batch-size', type=int, help='per-rank cap for this fixed-global-batch job')
     parser.add_argument('--wsd-end-epoch', type=int, help='change total epochs before WSD decay begins')
     parser.add_argument('--stop-at-epoch', type=int, help='checkpoint and exit after this many complete epochs')
@@ -135,8 +161,11 @@ def main(argv=None, *, prog=None):
     torch.manual_seed(config.seed)
     # DDP broadcasts rank zero's normalization buffers when wrapping the model.
     stats = statistics(roots, config, train_samples) if state is None and rank == 0 else None
-    model = LoomPolicy(config, stats).to(device)
-    if cuda:
+    load_gemma = state is None and not args.init_from and rank == 0
+    model = LoomPolicy(config, stats, load_gemma=load_gemma).to(device)
+    if state is None and args.init_from and rank == 0:
+        initialize_from_pretrained(model, args.init_from)
+    if cuda and config.variant != 'gemma_vision_backbone':
         # Trunk blocks have one fixed shape per micro-batch size; the reader's padded shapes vary, so it stays eager.
         for block in model.trunk:
             block.compile()

@@ -1,0 +1,9 @@
+{
+  "variant": "gemma_vision_backbone",
+  "gemma_weights": "google/gemma-4-E2B",
+  "max_refs": 0,
+  "absolute_state": true,
+  "current_frames": 1,
+  "max_prefix_len": 6,
+  "batch_size": 16
+}

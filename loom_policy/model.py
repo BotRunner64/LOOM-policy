@@ -81,16 +81,21 @@ class Block(nn.Module):
 
 
 class LoomPolicy(nn.Module):
-    def __init__(self, config, stats=None):
+    def __init__(self, config, stats=None, *, load_gemma=True):
         super().__init__()
         self.config = config
         dim, heads = config.dim, config.heads
-        patches = (config.image_size[0] // config.patch) * (config.image_size[1] // config.patch)
         parameter = lambda *shape: nn.Parameter(torch.randn(*shape) * 0.02)
 
         # Tokens.
-        self.patch = nn.Conv2d(3, dim, config.patch, config.patch)
-        self.patch_position = parameter(patches, dim)
+        self.vision = None
+        if config.variant == 'loom':
+            patches = (config.image_size[0] // config.patch) * (config.image_size[1] // config.patch)
+            self.patch = nn.Conv2d(3, dim, config.patch, config.patch)
+            self.patch_position = parameter(patches, dim)
+        else:
+            from loom_policy import gemma
+            self.vision = gemma.GemmaVision(dim)
         input_dim = STATE_DIM if config.absolute_state else FEATURE_DIM
         self.state = nn.Sequential(nn.Linear(input_dim, dim), nn.GELU(), nn.Linear(dim, dim))
         self.byte = nn.Embedding(256, dim)
@@ -110,11 +115,20 @@ class LoomPolicy(nn.Module):
         self.latent_kind = nn.Embedding(2, dim)
         self.slot = parameter(dim)
         self.prefix_proj = nn.Linear(FEATURE_DIM, dim)
-        width = config.trunk_dim
-        self.trunk_in = nn.Identity() if dim == width else nn.Linear(dim, width)
-        self.trunk = nn.ModuleList(Block(width, config.trunk_heads) for _ in range(config.trunk_layers))
-        self.trunk_norm = nn.LayerNorm(width)
+        if config.variant == 'gemma_vision_backbone':
+            self.trunk = gemma.GemmaBackbone()
+            width = self.trunk.config.hidden_size
+            self.trunk_in = nn.Linear(dim, width)
+        else:
+            width = config.trunk_dim
+            self.trunk_in = nn.Identity() if dim == width else nn.Linear(dim, width)
+            self.trunk = nn.ModuleList(Block(width, config.trunk_heads) for _ in range(config.trunk_layers))
+            self.trunk_norm = nn.LayerNorm(width)
         self.head = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, FEATURE_DIM))
+
+        if self.vision is not None and load_gemma and config.gemma_weights and not self.slot.is_meta:
+            backbone = self.trunk if config.variant == 'gemma_vision_backbone' else None
+            gemma.load_weights(config.gemma_weights, self.vision, backbone)
 
         for group, size in (('input', input_dim), ('action', FEATURE_DIM)):
             for suffix, default in (('center', 0.), ('scale', 1.)):
@@ -148,21 +162,26 @@ class LoomPolicy(nn.Module):
         pixels = (pixels.float() / 127.5 - 1).unflatten(2, (-1, patch)).unflatten(4, (-1, patch))
         return F.linear(pixels.permute(0, 2, 4, 1, 3, 5).flatten(3), self.patch.weight.flatten(1), self.patch.bias)
 
+    def image_tokens(self, pixels):
+        if self.vision is not None:
+            return self.vision(pixels)
+        image = self.embed_patches(pixels)
+        position = self.patch_position
+        base_grid = tuple(size // self.config.patch for size in self.config.image_size)
+        if image.shape[1:3] != base_grid:
+            grid = position.T.reshape(1, self.config.dim, *base_grid)
+            position = F.interpolate(grid, size=image.shape[1:3], mode='bicubic',
+                                     align_corners=False).flatten(2)[0].T
+        return image.flatten(1, 2) + position
+
     def encode(self, batch):
         """One [query count, dim] tensor per segment, in input order."""
         kind = batch['seg_kind']
         tokens, group = [], []
-        base_grid = tuple(size // self.config.patch for size in self.config.image_size)
         for views in batch['image_groups']:
-            image = self.embed_patches(views['pixels'])
-            position = self.patch_position
-            if image.shape[1:3] != base_grid:
-                grid = position.T.reshape(1, self.config.dim, *base_grid)
-                position = F.interpolate(grid, size=image.shape[1:3], mode='bicubic',
-                                         align_corners=False).flatten(2)[0].T
-            image = image.flatten(1, 2)
+            image = self.image_tokens(views['pixels'])
             fact = self.offset(views['off']) + self.camera(views['cam']) + self.modality.weight[0]
-            tokens.append((image + position + fact[:, None]).flatten(0, 1))
+            tokens.append((image + fact[:, None]).flatten(0, 1))
             group.append(views['seg'].repeat_interleave(image.shape[1]))
         state = (batch['state'] - self.input_center) / self.input_scale
         tokens.append(self.state(state) + self.offset(batch['st_off']) + self.modality.weight[1])
@@ -219,6 +238,8 @@ class LoomPolicy(nn.Module):
             content = torch.where(prefix_mask[..., None], self.prefix_proj(prefix_norm), content)
         slots = content + self.offset(torch.arange(1, horizon + 1, device=latents.device))
         x = self.trunk_in(torch.cat((latents, slots), 1))
+        if self.config.variant == 'gemma_vision_backbone':
+            return self.head(self.trunk(x, mask=mask)[:, -horizon:])
         for layer in self.trunk:
             x = layer(x, mask=mask)
         return self.head(self.trunk_norm(x[:, -horizon:]))
