@@ -45,15 +45,11 @@ is tight. Gradient accumulation preserves the global batch size.
 
 ## What gets transferred?
 
-![Both variants encode three views, one absolute state and an instruction with a shared Perceiver reader.](gemma-encode.svg)
-
 For a 192 × 256 view, the [vision adapter](../loom_policy/gemma.py) passes
 all 192 contextualized 16 × 16 patches to the reader. It takes the features
 before Gemma's spatial pooling, normalizes them and projects them to the
 reader width. Camera and time embeddings still come from LOOM. If you enable
 references outside this comparison, they share the same image encoder.
-
-![The same 306 tokens pass through either the 2560-wide LOOM transformer or the 1536-wide Gemma backbone. Only the last 50 tokens enter the action head.](gemma-decode.svg)
 
 The second variant feeds the reader latents and action slots into the 35
 Gemma transformer layers. All slots attend in both directions across the
@@ -62,13 +58,6 @@ values, and per-layer projections of the continuous inputs. LOOM still
 encodes the instruction bytes in the reader, so the policy omits Gemma's
 vocabulary tables and language head. Both variants use the same action
 targets, prefix masking and L1 loss as [LOOM](policy.md).
-
-The first difference in [`decode`](../loom_policy/model.py) is the width
-of `trunk_in`. The two paths return the same shape. For example, with three
-committed steps, `prefix_proj` replaces the content of slots 1–3. Training
-scores slots 4–50. At deployment, [`Policy.act`](../loom_policy/policy.py)
-keeps those first three absolute targets and converts the other 47 relative
-actions into absolute targets using the current state.
 
 ## Why make two comparisons?
 

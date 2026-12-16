@@ -45,7 +45,7 @@ on familiar or unseen setups is an [open experiment](docs/policy.md#does-the-ref
 Can LOOM reach the same task success rate with fewer demonstrations?
 The [Gemma 4 E2B study](docs/pretraining-study.md) compares three training
 presets. Start with LOOM, transfer the vision encoder alone, then transfer
-the backbone as well. [Trace the tensor shapes through both variants](docs/pretraining-study.md#what-gets-transferred).
+the backbone as well. Closed-loop success rates have yet to be measured.
 
 ## Try it without a robot
 
