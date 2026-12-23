@@ -1,5 +1,6 @@
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +17,24 @@ from loom_policy.policy import Policy
 from loom_policy.data import Source
 from loom_policy.geometry import relative
 from loom_policy.model import LoomPolicy
+
+
+def test_pretrained_packing_initialization(config, tmp_path):
+    source = LoomPolicy(config)
+    source.action_center.fill_(3)
+    path = tmp_path / 'pretrain.pt'
+    torch.save({'model': source.state_dict(), 'config': config.to_dict()}, path)
+    target = LoomPolicy(replace(config, absolute_state=True, max_text_bytes=64))
+    new_state = target.state[0].weight.detach().clone()
+    train.initialize_from_pretrained(target, path)
+    torch.testing.assert_close(target.state[0].weight, new_state)
+    torch.testing.assert_close(target.action_center, torch.zeros_like(target.action_center))
+    for name, weight in target.named_parameters():
+        if name != 'state.0.weight':
+            expected = source.get_parameter(name)
+            if name == 'byte_position.weight':
+                expected = expected[:64]
+            torch.testing.assert_close(weight, expected)
 
 
 def test_gbs128_partitions():
@@ -53,6 +72,24 @@ def test_epoch_anchor_coverage_and_resume(dataset, config):
         start += length - config.horizon
 
 
+def test_checkpoint_retention(tmp_path):
+    last = tmp_path / 'last.pt'
+    def save(step):
+        train.save_checkpoint(last, {'step': step}, pre_decay_step=5)
+    def saved():
+        return {p.name: torch.load(p, weights_only=True)['step'] for p in tmp_path.glob('*.pt')}
+
+    for step in (1, 2, 4):
+        save(step)
+    assert saved() == {'previous.pt': 2, 'last.pt': 4}
+    save(5)
+    assert saved() == {'pre_decay.pt': 5, 'last.pt': 5}
+    assert last.samefile(tmp_path / 'pre_decay.pt')
+    for step in (6, 8):
+        save(step)
+    assert saved() == {'pre_decay.pt': 5, 'last.pt': 8}
+
+
 def test_wsd_changed_world_resume(dataset, tmp_path, config):
     # Ten eligible anchors, hence global update sizes 3, 3, 3, 1 per epoch.
     config.global_batch_size = 3
@@ -85,6 +122,19 @@ def test_wsd_changed_world_resume(dataset, tmp_path, config):
     np.testing.assert_allclose([r['epoch'] for r in records], [.3, .6, .9, 1, 1.3, 1.6, 1.9, 2])
     np.testing.assert_allclose([r['lr'] for r in records[-3:]],
                                config.lr * (1 - np.cos(np.pi * np.array([.8, .2, 0]))) / 2)
+
+    # Epoch 1.5 is between two updates. Step 5 (epoch 1.3) is the last extendible cursor.
+    branch = tmp_path / 'branch'
+    branch.mkdir()
+    os.link(resumed / 'pre_decay.pt', branch / 'last.pt')
+    assert torch.load(branch / 'last.pt', weights_only=True)['step'] == 5
+    job(branch, 1, '--wsd-end-epoch', '3')
+    job(tmp_path / 'long-control', 1)
+    extended, expected = [torch.load(d / 'last.pt', weights_only=True) for d in (branch, tmp_path / 'long-control')]
+    assert extended['step'] == expected['step'] == 12
+    assert torch.load(branch / 'pre_decay.pt', weights_only=True)['step'] == 9
+    for name, weight in expected['model'].items():
+        torch.testing.assert_close(extended['model'][name], weight, atol=2e-5, rtol=1e-4)
 
 
 def test_rebot_single_absolute_state(dataset, tmp_path):

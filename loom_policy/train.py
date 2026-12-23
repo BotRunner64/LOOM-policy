@@ -1,7 +1,9 @@
 """Train the LOOM policy. Single process, or DDP under torchrun. `--output` resumes if it has a checkpoint."""
 import argparse
+from bisect import bisect_right
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+import fcntl
 import hashlib
 import json
 import math
@@ -76,6 +78,35 @@ def lr_multiplier(config, step, layout):
     return 0.5 * (1 - math.cos(math.pi * remaining))
 
 
+def link_checkpoint(source, target):
+    """Publish another name for a complete file without copying its tensors."""
+    if target.exists() and target.samefile(source):
+        return
+    temporary = target.with_suffix('.link.tmp')
+    temporary.unlink(missing_ok=True)
+    os.link(source, temporary)
+    os.replace(temporary, target)
+
+
+def pin_pre_decay(checkpoint):
+    link_checkpoint(checkpoint, checkpoint.with_name('pre_decay.pt'))
+    checkpoint.with_name('previous.pt').unlink(missing_ok=True)
+
+
+def save_checkpoint(checkpoint, payload, pre_decay_step):
+    step = payload['step']
+    temporary = checkpoint.with_suffix('.tmp')
+    torch.save(payload, temporary)
+    if step < pre_decay_step and checkpoint.exists():
+        link_checkpoint(checkpoint, checkpoint.with_name('previous.pt'))
+    os.replace(temporary, checkpoint)
+    if step == pre_decay_step:
+        pin_pre_decay(checkpoint)
+    elif step < pre_decay_step:
+        # Extending a plan at the old boundary returns the second slot to rolling use.
+        checkpoint.with_name('pre_decay.pt').unlink(missing_ok=True)
+
+
 @torch.no_grad()
 def initialize_from_pretrained(model, path):
     checkpoint = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
@@ -113,11 +144,38 @@ def main(argv=None, *, prog=None):
     parser.add_argument('--wsd-end-epoch', type=int, help='change total epochs before WSD decay begins')
     parser.add_argument('--stop-at-epoch', type=int, help='checkpoint and exit after this many complete epochs')
     parser.add_argument('--set', nargs='*', default=[], metavar='KEY=VALUE', help='config overrides')
+    parser.add_argument('--require-cuda', action='store_true', help='require a working CUDA device on every local rank')
     args = parser.parse_args(argv)
     if args.stop_at_epoch is not None and args.stop_at_epoch < 1:
         parser.error('--stop-at-epoch must be positive')
 
     rank, world = int(os.environ.get('RANK', 0)), int(os.environ.get('WORLD_SIZE', 1))
+    if args.require_cuda:
+        local_rank = int(os.environ.get('LOCAL_RANK', 0))
+        local_world = int(os.environ.get('LOCAL_WORLD_SIZE', 1))
+        visible = torch.cuda.device_count()
+        if not torch.cuda.is_available() or visible < local_world:
+            parser.error(f'CUDA preflight failed: rank={rank}, visible={visible}, required={local_world}, '
+                         f'torch={torch.__version__}, CUDA build={torch.version.cuda}')
+        device = torch.device('cuda', local_rank)
+        torch.cuda.set_device(device)
+        probe = torch.ones((16, 16), device=device, dtype=torch.bfloat16)
+        if (probe @ probe).sum().item() != 4096:
+            parser.error(f'CUDA preflight failed on rank {rank}: incorrect BF16 matrix product')
+        print(f'CUDA preflight passed: rank={rank}, device={device}, name={torch.cuda.get_device_name(device)}, '
+              f'visible={visible}, torch={torch.__version__}, CUDA build={torch.version.cuda}', flush=True)
+    if rank:
+        return train(args, parser, rank, world)
+    args.output.mkdir(parents=True, exist_ok=True)
+    with (args.output / '.train.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error('another trainer is writing to this output directory')
+        return train(args, parser, rank, world)
+
+
+def train(args, parser, rank, world):
     checkpoint = args.output / 'last.pt'
     state = torch.load(checkpoint, map_location='cpu', weights_only=True, mmap=True) if checkpoint.exists() else None
     # The plan travels with the checkpoint. Job limits apply only to this invocation.
@@ -143,6 +201,12 @@ def main(argv=None, *, prog=None):
     if state and state['consumed_samples'] != consumed:
         raise ValueError('checkpoint sample cursor disagrees with the fixed global batch plan')
     total_steps = config.epochs * layout.steps_per_epoch
+    # Last resume cursor accepted by the WSD extension guard, including a short final batch.
+    pre_decay_step = bisect_right(range(total_steps + 1), config.epochs - config.decay_epochs,
+                                  key=lambda s: layout.cursor(s) / epoch_size) - 1
+    if rank == 0 and state is not None and step == pre_decay_step:
+        # Also recovers a crash between publishing last.pt and pinning it.
+        pin_pre_decay(checkpoint)
     stop = min(args.stop_at_epoch or config.epochs, config.epochs) * layout.steps_per_epoch
     if rank == 0:
         print(f'Plan: {config.epochs} epochs of {epoch_size} anchors, {total_steps} steps, WSD, global batch {global_batch}. '
@@ -181,11 +245,18 @@ def main(argv=None, *, prog=None):
                                        gradient_as_bucket_view=True) if world > 1 else model
 
     if rank == 0:
-        args.output.mkdir(parents=True, exist_ok=True)
         (args.output / 'config.json').write_text(json.dumps(config.to_dict(), indent=2) + '\n')
         print(f'{sum(p.numel() for p in model.parameters()) / 1e6:.1f}M parameters, '
               f'{len(roots)} datasets, step {step}/{total_steps}', flush=True)
 
+    def save(step):
+        payload = {'model': model.state_dict(), 'optimizer': optimizer.state_dict(), 'step': step,
+                   'consumed_samples': layout.cursor(step), 'epoch_size': epoch_size, 'epoch_data_id': data_id,
+                   'config': json.loads(json.dumps(config.to_dict()))}
+        save_checkpoint(checkpoint, payload, pre_decay_step)
+
+    if rank == 0 and step == pre_decay_step == 0 and not checkpoint.exists():
+        save(0)
     batches = layout.index_batches(step, stop, world, rank, cap, config.seed)
     loader = iter(torch.utils.data.DataLoader(
         train_samples, batch_sampler=batches, collate_fn=collate, num_workers=config.workers,
@@ -239,12 +310,8 @@ def main(argv=None, *, prog=None):
             print(json.dumps(record), flush=True)
             with open(args.output / 'metrics.jsonl', 'a') as file:
                 file.write(json.dumps(record) + '\n')
-        if step % config.save_every == 0 or step == stop:
-            temporary = checkpoint.with_suffix('.tmp')
-            torch.save({'model': model.state_dict(), 'optimizer': optimizer.state_dict(), 'step': step,
-                        'consumed_samples': layout.cursor(step), 'epoch_size': epoch_size, 'epoch_data_id': data_id,
-                        'config': json.loads(json.dumps(config.to_dict()))}, temporary)
-            os.replace(temporary, checkpoint)
+        if step % config.save_every == 0 or step in (pre_decay_step, stop):
+            save(step)
     if world > 1:
         torch.distributed.destroy_process_group()
 
