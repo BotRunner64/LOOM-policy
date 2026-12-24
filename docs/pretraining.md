@@ -1,4 +1,4 @@
-# Pretrain LOOM 2B on LOOM v2
+# Pretrain LOOM with Gemma 4 E2B on LOOM v2
 
 The [pretraining preset](../configs/loom_v2_pretrain_2b.json) makes one
 shuffled pass over the eligible observations in all supplied datasets.
@@ -37,7 +37,8 @@ loom-data pack data/export --output data/packed --workers 8
 Pass the packed **root**, not the layout folder, even for a single dataset.
 Each selected layout must have a matching copy. The [loader](../loom_policy/data.py)
 checks the format, camera set, ordered episode indices, IDs and lengths,
-and total frame count. If the export changes, pack it again into a new root.
+and total frame count. Repack after changes to videos or episode boundaries.
+For text edits, replace only the layout’s `annotations.parquet` and restart the loader.
 
 ## Launch on eight GPUs
 
@@ -57,8 +58,7 @@ torchrun --standalone --nproc-per-node=8 -m loom_policy train \
 
 Check the startup plan before waiting for the first metrics. With eight
 GPUs and a per-GPU cap of 32, a full update takes four accumulation rounds
-to reach the global batch of 1,024. The first updates include CUDA compilation
-of the transformer blocks.
+to reach the global batch of 1,024.
 
 To [resume](training.md#resume-a-run), rerun against the same output and
 data, even if the GPU count changes. For an independent [ReBot run](training.md#start-a-new-run),

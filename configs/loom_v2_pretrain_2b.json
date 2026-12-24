@@ -1,11 +1,7 @@
 {
-  "trunk_dim": 2560,
-  "trunk_heads": 40,
-  "trunk_layers": 25,
   "absolute_state": false,
   "current_frames": 2,
   "max_refs": 0,
-  "max_text_bytes": 640,
   "horizon": 50,
   "epochs": 1,
   "global_batch_size": 1024,

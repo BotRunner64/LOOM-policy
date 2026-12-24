@@ -40,20 +40,53 @@ def test_adaptive_grid(native, expected):
 def test_segment_facts(dataset, config):
     samples = Samples([dataset], config)
     source = samples.sources[0]
-    states, _ = source.frames(0)
+    states = source.frames(0)
     segment = samples.segment(REFERENCE, 0, 0, 30, 5)
     assert segment['offsets'].tolist() == [-12, -9, -6, -3, 0]
     assert len(segment['images']) == 5
     assert [view.shape for view in segment['images'][1]] == [(3, 32, 48), (3, 48, 32), (3, 32, 32)]
     assert identify(segment['images'][1][2]) == (21, 2)
     np.testing.assert_allclose(segment['state'][2], relative(states[21], states[24]))
-    # Episode 0 switches instruction at frame 20: one text per run, at the offset where the run starts.
-    assert [(offset, bytes(data.tolist()).decode()) for offset, data in segment['texts']] == [
-        (-12, 'pick the cup'), (-9, '把杯子放下')]
+    # The subtask begins at frame 20. Frame 21 is its first observation.
+    assert [(offset, ids.tolist()) for offset, ids in segment['texts']] == [
+        (-12, [7, 9, 3, 4, 5]), (-9, [8, 9, 6])]
+    batch = collate([{'segments': [segment]}])
+    assert batch['txt_pos'].tolist() == [0, 1, 2, 3, 4, 0, 1, 2]
+    assert batch['txt_off'].tolist() == [-12] * 5 + [-9] * 3
     # Frames before the episode start are dropped; the previous frame is clamped to frame 0.
     early = samples.segment(CURRENT, 0, 0, 4, 5)
     assert early['offsets'].tolist() == [-3, 0]
     np.testing.assert_allclose(early['state'][0], relative(states[0], states[1]))
+
+
+def test_same_frame_text_uses_one_sequence(dataset, config):
+    samples = Samples([dataset], config, images=False)
+    segment = samples.segment(CURRENT, 0, 0, 21, 1)
+    batch = collate([{'segments': [segment]}])
+    prompt = 'Task: pick the cup\nSubtask: 把杯子放下'
+    ids = samples.tokenizer.encode(prompt, add_special_tokens=False).ids
+    assert batch['text'].tolist() == ids
+    assert batch['txt_pos'].tolist() == list(range(len(ids)))
+    assert batch['txt_off'].tolist() == [0] * len(ids)
+    assert 'txt_type' not in batch
+
+
+def test_sparse_text(dataset, config):
+    source = Source(dataset)
+    assert source.texts(0, np.array([19, 25])) == [(-6, 'task', 'pick the cup')]
+    assert source.texts(0, np.array([20, 24])) == [(-4, 'task', 'pick the cup'), (-4, 'subtask', '把杯子放下')]
+    segment = Samples([dataset], config, images=False).segment(CURRENT, 0, 4, 10, 2)
+    assert segment['texts'] == []
+    assert collate([{'segments': [segment]}])['text'].numel() == 0
+
+
+def test_stale_text_is_rejected(dataset, tmp_path):
+    root = tmp_path / 'stale'
+    shutil.copytree(dataset, root)
+    path = root / 'annotations.parquet'
+    pq.write_table(pq.read_table(path).replace_schema_metadata({}), path)
+    with pytest.raises(ValueError, match='inventory'):
+        Source(root)
 
 
 def test_sample_and_collate(dataset, config):
@@ -72,9 +105,9 @@ def test_sample_and_collate(dataset, config):
 
 
 def test_long_instruction_is_an_error(dataset, config):
-    config.max_text_bytes = 8
+    config.max_text_tokens = 4
     with pytest.raises(ValueError, match='Instruction'):
-        Samples([dataset], config).segment(CURRENT, 0, 1, 10, 2)
+        Samples([dataset], config).segment(CURRENT, 0, 0, 10, 2)
 
 
 def test_references_and_statistics(dataset, config):

@@ -25,9 +25,13 @@ For training across sources with two observations, use the
 **Data.** Replace `data/packing` with a [LOOM-data export](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md).
 `--data` accepts one or more layout, source or export directories. The loader
 looks for `meta/info.json` at the supplied level and up to two levels below it.
-It expects LeRobot v3.0 at 30 Hz, a 26-value `observation.state` and at least
+It expects `loom-v1` at 30 Hz, a 26-value `observation.state` and at least
 one recognized camera. Use all three [ReBot views](inference.md#prepare-an-observation)
 for the controller. At least one episode must have 51 or more frames.
+
+The loader reads only `annotations.parquet` for text. Each window receives
+the episode goal once, then each subtask at its first observed frame in the
+window. Missing labels add no tokens. Restart the loader after relabeling.
 
 **Normalization.** The Packing preset points to a file in a sibling
 `openpi_rebot` checkout. Check that `rebot_quantile_stats` points to statistics

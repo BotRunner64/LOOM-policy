@@ -60,9 +60,23 @@ zero in that recording. It does not come ten frames before the cup task.
 | Future action slots | +1, +2, …, +50 | When each target should be reached in the current episode |
 
 Within a segment, patches and states at the same instant share a frame
-offset. Image tokens also identify the camera and patch location. Text
-tokens carry UTF-8 byte positions. The reader knows the modality and
-whether the segment is current or a reference.
+offset. The [Gemma 4 E2B vision tower](../loom_policy/gemma.py) encodes
+each view separately. LOOM takes one feature per 16 × 16 patch before
+spatial pooling and adds the camera identity.
+
+All instructions share the text modality. The loader groups annotations
+at the same frame into one string, with one line per annotation.
+
+```text
+Task: Clean the table
+Subtask: Pick up the cup
+```
+
+The Gemma tokenizer reads the whole string, including the labels, without
+a chat template or added special tokens. Token positions run continuously
+across lines and restart at each frame. Missing annotations add no lines.
+LOOM projects Gemma’s scaled word embeddings from 1,536 to 512 features
+and adds the shared text embedding, token position and frame offset.
 
 The [Perceiver reader](../loom_policy/model.py) uses learned queries to
 attend to these tokens. Each query produces a summary, or **latent**.
@@ -101,10 +115,13 @@ the first point where the box trajectory can influence the cup prediction.
 Each slot can attend to every segment and every other slot. The same output
 head reads each slot, producing a `[50, 20]` chunk in one pass.
 
-The [default model](../loom_policy/config.py) projects the reader's 512
-features per token to 2,560 for the transformer. Its 25 layers use 40
-heads each. The [parameter-count test](../tests/test_model.py) checks the
-full model's 1,995,094,548 trainable parameters.
+The [default model](../loom_policy/config.py) projects the reader’s 512
+features to the Gemma backbone’s width of 1,536. All 35 layers use
+bidirectional attention over the unpadded sequence. The latent vectors
+and action slots have no vocabulary IDs, so the backbone uses its learned
+per-layer context projection without the per-layer token lookup. The
+policy has no language generation head. The [default model test](../tests/test_gemma.py)
+checks the total of 2,471,122,196 parameters.
 
 ## One base for all 50 targets
 

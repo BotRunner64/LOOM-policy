@@ -13,6 +13,7 @@ import time
 
 import numpy as np
 import torch
+from tokenizers import Tokenizer
 from torch.nn.parallel import DistributedDataParallel
 
 from loom_policy.config import Config
@@ -108,12 +109,9 @@ def save_checkpoint(checkpoint, payload, pre_decay_step):
 
 
 @torch.no_grad()
-def initialize_from_pretrained(model, path):
-    checkpoint = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+def initialize_from_pretrained(model, checkpoint):
     source = checkpoint['model']
     source_config = Config.from_checkpoint(checkpoint['config'])
-    if source_config.variant != model.config.variant:
-        raise ValueError(f'Cannot initialize {model.config.variant} from {source_config.variant}')
     # The new run owns its normalization buffers and optimizer.
     fresh = []
     for name, parameter in model.state_dict().items():
@@ -123,12 +121,12 @@ def initialize_from_pretrained(model, path):
         if name == 'state.0.weight' and source_config.absolute_state != model.config.absolute_state:
             fresh.append(name)
             continue
-        if name == 'byte_position.weight':
+        if name == 'text_position.weight':
             weight = weight[:parameter.shape[0]]
         if weight.shape != parameter.shape:
             raise ValueError(f'{name}: pretrained {tuple(weight.shape)}, expected {tuple(parameter.shape)}')
         parameter.copy_(weight)
-    print(f'Initialized from {path} (source step {checkpoint.get("step")}); '
+    print(f'Initialized from source step {checkpoint.get("step")}; '
           f'fresh parameters: {fresh}', flush=True)
 
 
@@ -187,7 +185,14 @@ def train(args, parser, rank, world):
         parser.error('world size exceeds the planned global batch size')
     groups = micro_batches(global_batch, world, rank, cap)
     roots = find_datasets(args.data)
-    train_samples = Samples(roots, config, seed=config.seed, packed=args.packed)
+    initial = None
+    if state is None and args.init_from:
+        initial = torch.load(args.init_from, map_location='cpu', weights_only=True, mmap=True)
+        Config.from_checkpoint(initial['config'])
+    tokenizer = None
+    if state or initial:
+        tokenizer = Tokenizer.from_str((state or initial)['tokenizer'])
+    train_samples = Samples(roots, config, seed=config.seed, packed=args.packed, tokenizer=tokenizer)
     epoch_size = int(train_samples.cumulative[-1])
     data_id = epoch_data_id(train_samples)
     if state and (state['epoch_size'] != epoch_size or state['epoch_data_id'] != data_id):
@@ -227,12 +232,9 @@ def train(args, parser, rank, world):
     stats = statistics(roots, config, train_samples) if state is None and rank == 0 else None
     load_gemma = state is None and not args.init_from and rank == 0
     model = LoomPolicy(config, stats, load_gemma=load_gemma).to(device)
-    if state is None and args.init_from and rank == 0:
-        initialize_from_pretrained(model, args.init_from)
-    if cuda and config.variant != 'gemma_vision_backbone':
-        # Trunk blocks have one fixed shape per micro-batch size; the reader's padded shapes vary, so it stays eager.
-        for block in model.trunk:
-            block.compile()
+    if initial and rank == 0:
+        initialize_from_pretrained(model, initial)
+    del initial
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, betas=(0.9, config.adam_beta2),
                                   weight_decay=config.weight_decay, fused=cuda)
     if state:
@@ -245,12 +247,14 @@ def train(args, parser, rank, world):
                                        gradient_as_bucket_view=True) if world > 1 else model
 
     if rank == 0:
+        tokenizer_json = train_samples.tokenizer.to_str()
         (args.output / 'config.json').write_text(json.dumps(config.to_dict(), indent=2) + '\n')
         print(f'{sum(p.numel() for p in model.parameters()) / 1e6:.1f}M parameters, '
               f'{len(roots)} datasets, step {step}/{total_steps}', flush=True)
 
     def save(step):
-        payload = {'model': model.state_dict(), 'optimizer': optimizer.state_dict(), 'step': step,
+        payload = {'tokenizer': tokenizer_json, 'model': model.state_dict(),
+                   'optimizer': optimizer.state_dict(), 'step': step,
                    'consumed_samples': layout.cursor(step), 'epoch_size': epoch_size, 'epoch_data_id': data_id,
                    'config': json.loads(json.dumps(config.to_dict()))}
         save_checkpoint(checkpoint, payload, pre_decay_step)

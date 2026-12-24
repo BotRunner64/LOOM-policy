@@ -27,8 +27,8 @@ class Policy:
             features = relative(before, states)
         offsets = (np.arange(len(states)) - len(states) + 1) * self.config.obs_stride
         images = [[resize(view, self.config.image_size, self.config.patch) for view in frame] for frame in images]
-        return make_segment(kind, features, offsets, [(offsets[0], instruction)], images,
-                            [CAMERAS.index(name) for name in cameras], self.config.max_text_bytes)
+        return make_segment(kind, features, offsets, [(offsets[0], 'task', instruction)], images,
+                            [CAMERAS.index(name) for name in cameras], self.model.tokenizer, self.config.max_text_tokens)
 
     @torch.no_grad()
     def encode(self, segments):

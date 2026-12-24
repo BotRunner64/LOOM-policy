@@ -4,6 +4,7 @@ import json
 
 import numpy as np
 import torch
+from tokenizers import Tokenizer
 
 from loom_policy.config import Config
 from loom_policy.data import Samples, batch_to, collate, find_datasets
@@ -14,6 +15,7 @@ from loom_policy.model import LoomPolicy
 def load_model(checkpoint, device):
     state = torch.load(checkpoint, map_location='cpu', weights_only=True, mmap=True)
     model = LoomPolicy(Config.from_checkpoint(state['config']), load_gemma=False)
+    model.tokenizer = Tokenizer.from_str(state['tokenizer'])
     model.load_state_dict(state['model'])
     return model.to(device).eval()
 
@@ -50,7 +52,8 @@ def main(argv=None, *, prog=None):
     model = load_model(args.checkpoint, device)
     roots = find_datasets(args.data)
     for refs in args.refs:
-        samples = Samples(roots, model.config, seed=model.config.seed, num_refs=refs, packed=args.packed)
+        samples = Samples(roots, model.config, seed=model.config.seed, num_refs=refs, packed=args.packed,
+                          tokenizer=model.tokenizer)
         print(json.dumps({'refs': refs, **evaluate(model, samples, args.batches, args.batch_size, device)}))
 
 

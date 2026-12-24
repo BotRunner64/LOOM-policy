@@ -1,4 +1,4 @@
-"""Read export-contract datasets (LeRobot v3.0, synchronous 30 fps) and build training samples.
+"""Read export-contract datasets (LOOM v1, synchronous 30 fps) and build training samples.
 
 A sample is one current segment (observed frames ending at t), 0..max_refs reference
 segments (windows of other episodes of the same dataset) and the action target
@@ -6,7 +6,9 @@ segments (windows of other episodes of the same dataset) and the action target
 instruction text; every token carries its frame offset from the segment anchor,
 which is the last frame of the segment.
 """
+from bisect import bisect_right
 from collections import defaultdict
+from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
@@ -20,6 +22,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from loom_policy.gemma import load_tokenizer
 from loom_policy.geometry import FEATURE_DIM, STATE_DIM, relative
 
 FPS = 30
@@ -161,6 +164,34 @@ def packed_directory(packed, root):
     return directory
 
 
+def read_annotations(root, episodes):
+    """Read text-v1 once. Keep a goal and sorted, disjoint steps per episode."""
+    table = pq.ParquetFile(root / 'annotations.parquet').read()
+    digest = sha256()
+    lengths = {}
+    for row in episodes:
+        eid, length = row['episode_id'], row['length']
+        digest.update(f'{eid} {length}\n'.encode())
+        lengths[eid] = length
+    metadata = table.schema.metadata or {}
+    if (metadata.get(b'loom.schema') != b'text-v1' or metadata.get(b'loom.ticks_per_second') != str(FPS).encode()
+            or metadata.get(b'loom.timeline') != digest.hexdigest().encode() or len(lengths) != len(episodes)):
+        raise ValueError(f'{root}: annotation schema, frame clock or episode inventory mismatch')
+    goals, steps = {}, defaultdict(list)
+    for eid, kind, start, end, text in zip(*(table[name].to_pylist() for name in
+                                             ('episode_id', 'type', 'start', 'end', 'text'))):
+        length = lengths.get(eid, 0)
+        if not (text and text.strip() and 0 <= start < end <= length):
+            raise ValueError(f'{root}: invalid annotation for {eid}')
+        if kind == 'task' and eid not in goals and (start, end) == (0, length):
+            goals[eid] = text
+        elif kind == 'subtask' and (not steps[eid] or steps[eid][-1][1] <= start):
+            steps[eid].append((start, end, text))
+        else:
+            raise ValueError(f'{root}: invalid or overlapping {kind} for {eid}')
+    return [(goals.get(eid), steps.get(eid, ())) for eid in lengths]
+
+
 class Source:
     """One dataset root. `packed` is its packed video directory, read instead of the MP4s."""
 
@@ -168,31 +199,30 @@ class Source:
         self.root = Path(root)
         self.info = json.loads((self.root / 'meta/info.json').read_text(encoding='utf-8'))
         features = self.info['features']
-        if (self.info.get('codebase_version') != 'v3.0' or self.info.get('fps') != FPS
+        if (self.info.get('codebase_version') != 'loom-v1' or self.info.get('fps') != FPS
                 or features.get(STATE_KEY, {}).get('shape') != [STATE_DIM]):
-            raise ValueError(f'{root}: not a contract dataset (LeRobot v3.0, {FPS} fps, {STATE_DIM}-d state)')
+            raise ValueError(f'{root}: not a contract dataset (LOOM v1, {FPS} fps, {STATE_DIM}-d state)')
         self.cameras = [i for i, name in enumerate(CAMERAS) if f'observation.images.{name}' in features]
         if not self.cameras:
             raise ValueError(f'{root}: no contract cameras')
-        tasks = pq.read_table(self.root / 'meta/tasks.parquet', columns=['task_index', 'task'])
-        self.tasks = dict(zip(tasks['task_index'].to_pylist(), tasks['task'].to_pylist()))
         files = sorted((self.root / 'meta/episodes').rglob('*.parquet'))
         names = pq.read_schema(files[0]).names
         columns = [name for name in names if name in ('episode_index', 'episode_id', 'length')
                    or name.startswith(('data/', 'videos/'))]
         table = pa.concat_tables(pq.read_table(file, columns=columns) for file in files)
         self.episodes = sorted(table.to_pylist(), key=lambda row: row['episode_index'])
+        self.annotations = read_annotations(self.root, self.episodes)
         self._load_states()
         self.packed = PackedVideos(packed, self) if packed is not None else None
 
     def _load_states(self):
-        """Read the states and task indices of all episodes once; DataLoader workers share them after fork."""
+        """Read the states of all episodes once; DataLoader workers share them after fork."""
         lengths = np.array([row['length'] for row in self.episodes])
         indices = np.array([row['episode_index'] for row in self.episodes])
         self.offsets = np.concatenate(([0], np.cumsum(lengths)))
         files = sorted({(row['data/chunk_index'], row['data/file_index']) for row in self.episodes})
         paths = [self.root / self.info['data_path'].format(chunk_index=c, file_index=f) for c, f in files]
-        columns = [STATE_KEY, 'episode_index', 'frame_index', 'task_index']
+        columns = [STATE_KEY, 'episode_index', 'frame_index']
 
         def read(path):
             table = pq.read_table(path, columns=columns)
@@ -202,16 +232,16 @@ class Source:
                     or (frame < 0).any() or (frame >= lengths[episode]).any():
                 raise ValueError(f'{path}: frame rows differ from episode metadata')
             states = table[STATE_KEY].combine_chunks().flatten().to_numpy(zero_copy_only=False)
-            return self.offsets[episode] + frame, states.reshape(-1, STATE_DIM), table['task_index'].to_numpy()
+            return self.offsets[episode] + frame, states.reshape(-1, STATE_DIM)
 
         # Fill preallocated arrays a few files at a time, to bound the peak memory.
-        self.states, self.task_index, filled = None, np.zeros(self.offsets[-1], np.int32), 0
+        self.states, filled = None, 0
         with ThreadPoolExecutor(8) as pool:
             for first in range(0, len(paths), 8):
-                for rows, states, tasks in pool.map(read, paths[first:first + 8]):
+                for rows, states in pool.map(read, paths[first:first + 8]):
                     if self.states is None:
                         self.states = np.full((self.offsets[-1], STATE_DIM), np.nan, states.dtype)
-                    self.states[rows], self.task_index[rows] = states, tasks
+                    self.states[rows] = states
                     filled += len(rows)
         if filled != self.offsets[-1] or np.isnan(self.states[:, 0]).any():
             raise ValueError(f'{self.root}: frame rows differ from episode metadata')
@@ -221,9 +251,23 @@ class Source:
         return f"{self.root.parent.name}/{self.root.name}/{row.get('episode_id', row['episode_index'])}"
 
     def frames(self, episode):
-        """(states [N, 26] float64, task_index [N]) of one episode."""
+        """States [N, 26] float64 of one episode."""
         start, stop = self.offsets[episode], self.offsets[episode + 1]
-        return self.states[start:stop].astype(np.float64), self.task_index[start:stop]
+        return self.states[start:stop].astype(np.float64)
+
+    def texts(self, episode, frames):
+        """Emit the goal once and each step at its first observed frame."""
+        goal, steps = self.annotations[episode]
+        anchor = frames[-1]
+        texts = [(frames[0] - anchor, 'task', goal)] if goal else []
+        i = bisect_right(steps, frames[0], key=lambda step: step[1])
+        while i < len(steps) and steps[i][0] <= anchor:
+            start, end, text = steps[i]
+            frame = frames[np.searchsorted(frames, start)]
+            if frame < end:
+                texts.append((frame - anchor, 'subtask', text))
+            i += 1
+        return texts
 
     def images(self, episode, indices, size, patch):
         """RGB views in frame, camera order: one tuple of H x W x 3 arrays per frame; shapes can differ."""
@@ -243,18 +287,25 @@ class Source:
         return list(zip(*views, strict=True))
 
 
-def make_segment(kind, features, offsets, texts, images=None, cameras=(), max_text_bytes=256):
+def make_segment(kind, features, offsets, texts, images, cameras, tokenizer, max_text_tokens):
     """One segment as tensors.
 
     features [F, D] absolute states or relative state features, offsets [F] frame offsets from the anchor,
-    texts [(offset, instruction)], images [F][C] of H x W x 3 uint8 or None, cameras [C] ids.
+    texts [(offset, type, instruction)], images [F][C] of H x W x 3 uint8 or None, cameras [C] ids.
     """
+    # Keep one position sequence per frame so each label stays with its content.
+    lines = defaultdict(list)
+    for offset, role, text in texts:
+        if not text.strip():
+            raise ValueError('Instruction must be nonempty')
+        lines[offset].append(f'{role.capitalize()}: {text}')
     encoded = []
-    for offset, text in texts:
-        data = text.encode('utf-8')
-        if not 0 < len(data) <= max_text_bytes:
-            raise ValueError(f'Instruction of {len(data)} bytes outside 1..{max_text_bytes}: {text[:80]!r}')
-        encoded.append((offset, torch.frombuffer(bytearray(data), dtype=torch.uint8).long()))
+    for offset, instructions in lines.items():
+        text = '\n'.join(instructions)
+        ids = tokenizer.encode(text, add_special_tokens=False).ids
+        if not 0 < len(ids) <= max_text_tokens:
+            raise ValueError(f'Instruction of {len(ids)} tokens outside 1..{max_text_tokens}: {text[:80]!r}')
+        encoded.append((offset, torch.tensor(ids, dtype=torch.long)))
     segment = {'kind': kind, 'state': torch.as_tensor(np.asarray(features, dtype=np.float32)),
                'offsets': torch.as_tensor(np.asarray(offsets, dtype=np.float32)), 'texts': encoded}
     if images is not None:
@@ -287,7 +338,7 @@ def collate(samples):
             parts['seg_sample'].append(torch.tensor([number]))
             parts['seg_kind'].append(torch.tensor([segment['kind']]))
             index += 1
-    batch = {key: torch.cat(value) for key, value in parts.items() if value}
+    batch = {key: torch.cat(value) if value else torch.empty(0, dtype=torch.long) for key, value in parts.items()}
     batch['image_groups'] = []
     for views in image_groups.values():
         pixels, segments, offsets, cameras = zip(*views)
@@ -314,8 +365,9 @@ class Samples(torch.utils.data.Dataset):
     (<packed>/<source>/<layout> for each root) whose videos are read instead of the MP4s.
     """
 
-    def __init__(self, roots, config, seed=0, num_refs=None, images=True, packed=None):
+    def __init__(self, roots, config, seed=0, num_refs=None, images=True, packed=None, tokenizer=None):
         self.config, self.seed, self.num_refs, self.with_images = config, seed, num_refs, images
+        self.tokenizer = tokenizer if tokenizer is not None else load_tokenizer(config.gemma_weights)
         self._pool = self._pool_pid = None
         self.sources = [Source(root, packed_directory(packed, root) if packed and images else None) for root in roots]
         # Reference segments are windows of the other episodes of the same dataset.
@@ -331,16 +383,16 @@ class Samples(torch.utils.data.Dataset):
     def segment(self, kind, number, episode, end, count):
         """Up to `count` observed frames, obs_stride apart, ending at frame `end`."""
         config, source = self.config, self.sources[number]
-        states, tasks = source.frames(episode)
+        states = source.frames(episode)
         frames = np.arange(end - (count - 1) * config.obs_stride, end + 1, config.obs_stride)
         frames = frames[frames >= 0]
         features = states[frames]
         if not config.absolute_state:
             features = relative(states[np.maximum(frames - config.obs_stride, 0)], features)
-        changes = [i for i in range(len(frames)) if i == 0 or tasks[frames[i]] != tasks[frames[i - 1]]]
-        texts = [(frames[i] - end, source.tasks[int(tasks[frames[i]])]) for i in changes]
+        texts = source.texts(episode, frames)
         images = source.images(episode, frames.tolist(), config.image_size, config.patch) if self.with_images else None
-        return make_segment(kind, features, frames - end, texts, images, source.cameras, config.max_text_bytes)
+        return make_segment(kind, features, frames - end, texts, images, source.cameras,
+                            self.tokenizer, config.max_text_tokens)
 
     def sample(self, rng, anchor=None):
         config = self.config
@@ -349,7 +401,7 @@ class Samples(torch.utils.data.Dataset):
         number, episode, length = self.episodes[pick]
         start = int(self.cumulative[pick - 1]) if pick else 0
         t = int(rng.integers(length - config.horizon)) if anchor is None else anchor - start
-        states, _ = self.sources[number].frames(episode)
+        states = self.sources[number].frames(episode)
         segments = [self.segment(CURRENT, number, episode, t, config.current_frames)]
         # Draw one spare, so that dropping the current episode still leaves `count` (no scan of the pool).
         pool = self.references[number]

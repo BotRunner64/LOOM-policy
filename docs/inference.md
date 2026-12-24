@@ -31,7 +31,7 @@ provides the model dimensions, input convention and normalization statistics.
 | `states` | `[frames, 26]` absolute states, oldest first, ending at the current frame. |
 | `images` | `images[frame][camera]` as RGB `uint8` arrays of shape `[height, width, 3]`. Views can differ in size. |
 | `cameras` | Names in the same order as the views in every frame. Match the checkpoint's training views. |
-| `instruction` | A nonempty string. The limit is 256 UTF-8 bytes for ReBot and 640 for pretraining. Longer strings raise an error. |
+| `instruction` | Pass the raw task instruction. The policy adds `Task: ` before tokenization. The prefix counts toward `max_text_tokens` (256 by default). |
 
 Use the same layout for observations, queued targets and returned targets.
 Each rotation maps end-effector coordinates into the observation's reference

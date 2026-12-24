@@ -7,84 +7,62 @@ import numpy as np
 import pytest
 import torch
 
-from loom_policy import train
+from loom_policy import gemma, train
 from loom_policy.config import Config
 from loom_policy.data import Samples, collate
 from loom_policy.eval import load_model
 from loom_policy.model import LoomPolicy
-
-pytest.importorskip('transformers', minversion='5.27.1')
-from safetensors.torch import save_file
-from loom_policy import gemma
+from tiny_gemma import save_gemma
 
 
-@pytest.fixture
-def small_gemma(monkeypatch):
-    def vision():
-        return gemma.Gemma4VisionConfig(
-            hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2,
-            num_key_value_heads=2, head_dim=16, position_embedding_size=16, use_clipped_linears=True)
-
-    def backbone():
-        return gemma.Gemma4TextConfig(
-            hidden_size=48, intermediate_size=64, num_hidden_layers=4, num_attention_heads=2,
-            num_key_value_heads=1, num_kv_shared_layers=2, hidden_size_per_layer_input=8,
-            layer_types=['sliding_attention', 'full_attention'] * 2, head_dim=16, global_head_dim=32,
-            use_bidirectional_attention='all', use_double_wide_mlp=True, use_cache=False,
-            vocab_size=8, vocab_size_per_layer_input=8)
-
-    monkeypatch.setattr(gemma, 'vision_config', vision)
-    monkeypatch.setattr(gemma, 'backbone_config', backbone)
-
-
-def save_gemma(model, path):
-    tensors = {'model.vision_tower.' + k: v for k, v in model.vision.tower.state_dict().items()}
-    if model.config.variant == 'gemma_vision_backbone':
-        tensors.update({'model.language_model.' + k: v for k, v in model.trunk.state_dict().items()})
-    save_file(tensors, path)
-
-
-@pytest.mark.parametrize('variant', ['gemma_vision', 'gemma_vision_backbone'])
-def test_e2b_presets(variant):
+def test_e2b_presets():
     presets = Path(__file__).resolve().parents[1] / 'configs'
-    config = Config.load(presets / f'{variant}.json')
-    assert config == replace(Config.load(presets / 'rebot_observation.json'), variant=variant)
-    assert config.gemma_weights == 'google/gemma-4-E2B'
+    for preset in presets.glob('*.json'):
+        assert Config.load(preset).gemma_weights == 'google/gemma-4-E2B'
     with torch.device('meta'):
-        model = LoomPolicy(config)
-    assert model.vision.tower.config.patch_size == config.patch == 16
+        model = LoomPolicy(Config())
+    assert model.vision.tower.config.patch_size == model.config.patch == 16
     assert len(model.vision.tower.encoder.layers) == 16
-    if variant == 'gemma_vision':
-        assert len(model.trunk) == 25
-    else:
-        assert len(model.trunk.layers) == 35
-        assert model.trunk_in.out_features == 1536
-        assert not any('embed_tokens' in k for k in model.state_dict())
+    assert len(model.trunk.layers) == 35
+    assert model.modality.num_embeddings == 3
+    assert model.trunk_in.weight.shape == (1536, 512)
+    assert model.trunk.embed_tokens.weight.shape == (262144, 1536)
+    assert not hasattr(model.trunk, 'embed_tokens_per_layer')
+    assert sum(p.numel() for p in model.parameters()) == 2_471_122_196
 
 
-@pytest.mark.parametrize('variant', ['gemma_vision', 'gemma_vision_backbone'])
-def test_gemma_transfer_and_reload(small_gemma, config, dataset, tmp_path, variant):
+def test_incompatible_checkpoint_is_rejected_before_model_allocation(tmp_path):
+    path = tmp_path / 'old.pt'
+    torch.save({'config': {}}, path)
+    with pytest.raises(ValueError, match='Gemma token embeddings'):
+        load_model(path, 'cpu')
+
+
+def test_gemma_transfer_and_reload(config, dataset, tmp_path):
     torch.manual_seed(123)
-    config = replace(config, variant=variant, gemma_weights=None)
-    source = LoomPolicy(config)
+    source = LoomPolicy(config, load_gemma=False)
     source.vision.tower.encoder.layers[0].mlp.up_proj.input_min.fill_(-5.)
     weights = tmp_path / 'model.safetensors'
     save_gemma(source, weights)
     config = replace(config, gemma_weights=str(tmp_path))
     model = LoomPolicy(config)
     weights.unlink()
+    tokenizer = gemma.load_tokenizer(config.gemma_weights)
     torch.testing.assert_close(model.vision.tower.state_dict(), source.vision.tower.state_dict())
-    if variant == 'gemma_vision_backbone':
-        torch.testing.assert_close(model.trunk.state_dict(), source.trunk.state_dict())
+    torch.testing.assert_close(model.trunk.state_dict(), source.trunk.state_dict())
 
     rng = np.random.default_rng(0)
     samples = [Samples([dataset], config, num_refs=n).sample(rng) for n in (0, 2)]
     batch = collate(samples)
     batch['prefix_lengths'] = torch.tensor([1, 3])
+    seen = []
+    model.text_project.register_forward_pre_hook(lambda module, args: seen.append(args[0]))
     loss, actions = model(batch)
+    torch.testing.assert_close(seen[0], source.trunk.embed_tokens(batch['text']))
     assert actions.shape == (2, config.horizon, 20) and torch.isfinite(loss)
     loss.backward()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())
+    assert model.trunk.embed_tokens.weight.grad.abs().sum() > 0
     assert model.vision.tower.patch_embedder.input_proj.weight.grad.abs().sum() > 0
     model.eval()
     with torch.no_grad():
@@ -93,11 +71,13 @@ def test_gemma_transfer_and_reload(small_gemma, config, dataset, tmp_path, varia
         torch.testing.assert_close(single[0], expected[0], atol=1e-5, rtol=1e-4)
 
     path = tmp_path / 'policy.pt'
-    torch.save({'config': config.to_dict(), 'model': model.state_dict()}, path)
+    checkpoint = {'config': config.to_dict(), 'model': model.state_dict(), 'tokenizer': tokenizer.to_str()}
+    torch.save(checkpoint, path)
+    (tmp_path / 'tokenizer.json').unlink()
     restored = load_model(path, 'cpu')
     torch.testing.assert_close(restored(batch)[1], expected)
     fresh = LoomPolicy(config, load_gemma=False)
-    train.initialize_from_pretrained(fresh, path)
+    train.initialize_from_pretrained(fresh, checkpoint)
     torch.testing.assert_close(fresh.eval()(batch)[1], expected)
     assert fresh.vision.tower.encoder.layers[0].mlp.up_proj.input_min.item() == -5.
 
@@ -127,9 +107,9 @@ def test_gemma_patch_order(small_gemma):
     torch.testing.assert_close(patches[:, 4], expected)
 
 
-def test_gemma_resume_offline(small_gemma, config, dataset, tmp_path, monkeypatch):
+def test_gemma_resume_offline(config, dataset, tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
-    config = replace(config, variant='gemma_vision_backbone', horizon=51, epochs=2, max_refs=0,
+    config = replace(config, horizon=51, epochs=2, max_refs=0,
                      global_batch_size=10, gemma_weights=str(tmp_path / 'model.safetensors'))
     plan = tmp_path / 'config.json'
     plan.write_text(json.dumps(config.to_dict()))
@@ -138,7 +118,12 @@ def test_gemma_resume_offline(small_gemma, config, dataset, tmp_path, monkeypatc
     args = ['--data', str(dataset), '--output', str(tmp_path / 'run')]
     train.main([*args, '--config', str(plan), '--stop-at-epoch', '1'])
     Path(config.gemma_weights).unlink()
+    (tmp_path / 'tokenizer.json').unlink()
     train.main(args)
     state = torch.load(tmp_path / 'run/last.pt', weights_only=True)
-    assert state['step'] == 2 and state['config']['variant'] == config.variant
+    assert state['step'] == 2
+    tokenizer = load_model(tmp_path / 'run/last.pt', 'cpu').tokenizer
+    assert tokenizer.encode('pick the cup', add_special_tokens=False).ids == [3, 4, 5]
+    train.main(['--data', str(dataset), '--output', str(tmp_path / 'fresh'), '--config', str(plan),
+                '--init-from', str(tmp_path / 'run/last.pt')])
     assert not torch.equal(state['model']['trunk.norm.weight'], source.trunk.norm.weight)

@@ -3,11 +3,10 @@ from pathlib import Path
 
 import torch
 from torch import nn
-
-try:
-    from transformers import Gemma4TextConfig, Gemma4TextModel, Gemma4VisionConfig, Gemma4VisionModel
-except ImportError as exc:
-    raise ImportError('Install the Gemma extra with pip install -e ".[gemma]"') from exc
+from huggingface_hub import hf_hub_download
+from safetensors import safe_open
+from tokenizers import Tokenizer
+from transformers import Gemma4TextConfig, Gemma4TextModel, Gemma4VisionConfig, Gemma4VisionModel
 
 
 def vision_config():
@@ -21,7 +20,7 @@ def backbone_config():
         hidden_size=1536, intermediate_size=6144, num_hidden_layers=35, num_key_value_heads=1,
         layer_types=(['sliding_attention'] * 4 + ['full_attention']) * 7,
         num_kv_shared_layers=20, use_double_wide_mlp=True, use_bidirectional_attention='all',
-        use_cache=False, vocab_size=1, vocab_size_per_layer_input=1, bos_token_id=None, eos_token_id=None,
+        use_cache=False, vocab_size_per_layer_input=1,
     )
 
 
@@ -50,9 +49,9 @@ class GemmaVision(nn.Module):
 
 class GemmaBackbone(Gemma4TextModel):
     def __init__(self):
-        # Only allocate a placeholder row for each unused vocabulary table.
+        # The reader uses the standard word table. Only the per-layer table is unused.
         super().__init__(backbone_config())
-        del self.embed_tokens, self.embed_tokens_per_layer
+        del self.embed_tokens_per_layer
 
     def get_per_layer_inputs(self, input_ids, inputs_embeds):
         # No token identities for latents or slots. Gemma's project_per_layer_inputs
@@ -70,18 +69,22 @@ class GemmaBackbone(Gemma4TextModel):
         return super().forward(inputs_embeds=x, position_ids=positions, attention_mask=masks).last_hidden_state
 
 
-def load_weights(source, vision, backbone=None):
-    """Read just the transferred tensors from the official E2B safetensors file."""
-    from huggingface_hub import hf_hub_download
-    from safetensors import safe_open
-
+def asset(source, name):
+    """Resolve the tokenizer and weights from the same Gemma snapshot."""
     path = Path(source).expanduser()
+    if path.is_file():
+        return path if name == 'model.safetensors' else path.with_name(name)
     if path.is_dir():
-        path = path / 'model.safetensors'
-    elif not path.is_file():
-        path = hf_hub_download(source, 'model.safetensors')
-    with safe_open(path, framework='pt', device='cpu') as weights:
+        return path / name
+    return hf_hub_download(source, name)
+
+
+def load_tokenizer(source):
+    return Tokenizer.from_file(str(asset(source, 'tokenizer.json')))
+
+
+def load_weights(source, vision, backbone):
+    """Read the vision tower, word embedding and transformer from E2B."""
+    with safe_open(asset(source, 'model.safetensors'), framework='pt', device='cpu') as weights:
         for prefix, module in [('model.vision_tower.', vision.tower), ('model.language_model.', backbone)]:
-            if module is not None:
-                # Includes the vision clipping bounds and decoder layer scalars.
-                module.load_state_dict({k: weights.get_tensor(prefix + k) for k in module.state_dict()})
+            module.load_state_dict({k: weights.get_tensor(prefix + k) for k in module.state_dict()})

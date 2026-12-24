@@ -14,13 +14,6 @@ def test_pad_groups():
     assert mask.tolist() == [[True, True, False], [False] * 3, [True] * 3]
 
 
-def test_patch_matmul_matches_the_convolution(config):
-    model = LoomPolicy(config)
-    pixels = torch.randint(0, 256, (2, 3, 32, 48), dtype=torch.uint8)
-    expected = model.patch(pixels.float() / 127.5 - 1).permute(0, 2, 3, 1)
-    torch.testing.assert_close(model.embed_patches(pixels), expected, atol=1e-5, rtol=1e-5)
-
-
 def make(dataset, config, refs):
     torch.manual_seed(0)
     samples = Samples([dataset], config)
@@ -99,7 +92,7 @@ def test_current_and_all_references_each_get_one_budget(dataset, config):
         latents = model.encode(batch)
         assert [len(x) for x in latents] == [256, 256, 256, 256, 128, 128, 256, 86, 85, 85]
         trunk_masks = []
-        hook = model.trunk[0].register_forward_pre_hook(
+        hook = model.trunk.register_forward_pre_hook(
             lambda module, args, kwargs: trunk_masks.append(kwargs['mask']), with_kwargs=True)
         model.decode(latents, batch['seg_sample'], batch['seg_kind'], len(drawn))
         hook.remove()
@@ -108,11 +101,10 @@ def test_current_and_all_references_each_get_one_budget(dataset, config):
     assert mask.sum(dim=1).tolist() == [n + config.horizon for n in (256, 512, 512, 512)]
 
 
-def test_default_model_is_2b():
-    config = Config.load()
-    with torch.device('meta'):
-        model = LoomPolicy(config)
-    assert model.latents.shape == (256, 512)
-    assert model.trunk_in.weight.shape == (2560, 512)
-    assert len(model.trunk) == 25 and all(layer.heads == 40 for layer in model.trunk)
-    assert sum(p.numel() for p in model.parameters()) == 1_995_094_548
+def test_missing_text_keeps_embedding_in_training_graph(dataset, config):
+    model, drawn = make(dataset, config, [0])
+    drawn[0]['segments'][0]['texts'] = []
+    loss, actions = model.train()(collate(drawn))
+    assert actions.isfinite().all()
+    loss.backward()
+    assert model.trunk.embed_tokens.weight.grad.count_nonzero() == 0

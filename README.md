@@ -40,12 +40,13 @@ result gives little evidence that the policy used the camera orientation.
 observation-only baseline. Whether matching references improve task success
 on familiar or unseen setups is an [open experiment](docs/policy.md#does-the-reference-help).
 
-## How much task data does LOOM need?
+## What comes from Gemma?
 
-Can LOOM reach the same task success rate with fewer demonstrations?
-The [Gemma 4 E2B study](docs/pretraining-study.md) compares three training
-presets. Start with LOOM, transfer the vision encoder alone, then transfer
-the backbone as well. Closed-loop success rates have yet to be measured.
+LOOM fine-tunes the [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B)
+vision encoder, word embeddings and 35-layer transformer.
+The LOOM reader combines patch features, instruction embeddings and arm
+states into summaries. The transformer sees those summaries and action
+slots together. A regression head predicts the next 50 actions.
 
 ## Try it without a robot
 
@@ -66,7 +67,13 @@ encoded references give the same result.
 
 For a one-epoch ReBot baseline, replace `data/packing` with a
 [LOOM-data export](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md)
-and use a new output directory. An existing `last.pt` resumes its saved plan.
+and use a new output directory. A fresh run downloads the Gemma weights
+and tokenizer from Hugging Face. For offline training, append
+`--set 'gemma_weights="/path/to/gemma-4-E2B"'` with `model.safetensors`
+and `tokenizer.json` from the same snapshot in that directory.
+
+Each checkpoint includes the tokenizer and model weights. An existing
+`last.pt` resumes its saved plan. Older byte-based checkpoints are incompatible.
 
 ```bash
 loom-policy train --config configs/rebot_observation.json \

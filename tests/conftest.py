@@ -1,13 +1,18 @@
 """A small synthetic export-contract dataset with landscape, portrait and square cameras."""
 import json
+from hashlib import sha256
 
 import av
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
+import tiny_gemma
+from loom_policy import gemma
 from loom_policy.config import Config
+from loom_policy.model import LoomPolicy
 
 CAMERAS = ('top', 'left_wrist', 'right_wrist')
 CAMERA_SIZES = ((48, 64), (64, 48), (32, 32))
@@ -52,12 +57,11 @@ def dataset(tmp_path_factory):
     rows, episodes, index = [], [], 0
     for episode, length in enumerate(lengths):
         state = states(length, rng)
-        tasks = [0 if k < length // 2 else 1 for k in range(length)] if episode == 0 else [episode % 2] * length
         rows.append(pa.table({
             'observation.state': pa.FixedSizeListArray.from_arrays(pa.array(state.reshape(-1), pa.float32()), 26),
             'timestamp': pa.array(np.arange(length) / 30, pa.float32()),
             'frame_index': np.arange(length), 'episode_index': np.full(length, episode),
-            'index': index + np.arange(length), 'task_index': np.array(tasks)}))
+            'index': index + np.arange(length)}))
         row = {'episode_index': episode, 'episode_id': f'ep_{episode}', 'length': length,
                'data/chunk_index': 0, 'data/file_index': 0}
         for number, camera in enumerate(CAMERAS):
@@ -82,12 +86,20 @@ def dataset(tmp_path_factory):
             writer.write_table(table)
     (root / 'meta/episodes/chunk-000').mkdir(parents=True)
     pq.write_table(pa.Table.from_pylist(episodes), root / 'meta/episodes/chunk-000/file-000.parquet')
-    pq.write_table(pa.table({'task_index': [0, 1], 'task': ['pick the cup', '把杯子放下']}), root / 'meta/tasks.parquet')
+    timeline = ''.join(f'ep_{i} {n}\n' for i, n in enumerate(lengths))
+    labels = [dict(episode_id='ep_0', type='subtask', start=20, end=25, text='把杯子放下')]
+    labels.extend(dict(episode_id=f'ep_{i}', type='task', start=0, end=n,
+                       text='把杯子放下' if i % 2 else 'pick the cup')
+                  for i, n in enumerate(lengths) if i != 4)
+    text = pa.Table.from_pylist(labels).replace_schema_metadata({
+        'loom.schema': 'text-v1', 'loom.ticks_per_second': '30',
+        'loom.timeline': sha256(timeline.encode()).hexdigest()})
+    pq.write_table(text, root / 'annotations.parquet')
     features = {'observation.state': {'dtype': 'float32', 'shape': [26]},
                 **{f'observation.images.{camera}': {'dtype': 'video', 'shape': [*size, 3]}
                    for camera, size in zip(CAMERAS, CAMERA_SIZES)}}
     (root / 'meta/info.json').write_text(json.dumps({
-        'codebase_version': 'v3.0', 'fps': 30, 'features': features,
+        'codebase_version': 'loom-v1', 'fps': 30, 'features': features,
         'data_path': 'data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet',
         'video_path': 'videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4'}))
     return root
@@ -131,8 +143,20 @@ def packed(dataset, tmp_path_factory):
 
 
 @pytest.fixture
-def config():
-    return Config(image_size=(32, 48), obs_stride=3, current_frames=2, ref_frames=5, max_refs=2, horizon=8,
-                  dim=32, heads=2, num_latents=4, reader_blocks=1, reader_self_layers=1,
-                  trunk_dim=64, trunk_heads=4, trunk_layers=2,
-                  stats_samples=20, batch_size=3, workers=0)
+def small_gemma(monkeypatch):
+    monkeypatch.setattr(gemma, 'vision_config', tiny_gemma.vision)
+    monkeypatch.setattr(gemma, 'backbone_config', tiny_gemma.backbone)
+
+
+@pytest.fixture
+def config(tmp_path, small_gemma):
+    vocab = ['<pad>', '<unk>', '<bos>', 'pick', 'the', 'cup', '把杯子放下', 'Task', 'Subtask', ':']
+    tokenizer = Tokenizer(models.WordLevel(dict(zip(vocab, range(len(vocab)))), unk_token='<unk>'))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.post_processor = processors.TemplateProcessing(single='<bos> $A', special_tokens=[('<bos>', 2)])
+    tokenizer.save(str(tmp_path / 'tokenizer.json'))
+    config = Config(image_size=(32, 48), obs_stride=3, current_frames=2, ref_frames=5, max_refs=2, horizon=8,
+                    dim=32, heads=2, num_latents=4, reader_blocks=1, reader_self_layers=1,
+                    gemma_weights=str(tmp_path), stats_samples=20, batch_size=3, workers=0)
+    tiny_gemma.save_gemma(LoomPolicy(config, load_gemma=False), tmp_path / 'model.safetensors')
+    return config

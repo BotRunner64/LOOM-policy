@@ -1,7 +1,7 @@
 """Reader + shared transformer + action slots.
 
 1. Every segment goes through the same reader (Perceiver IO): its image patches,
-   state tokens and text bytes are read by cross-attention. The current segment
+   state tokens and text tokens are read by cross-attention. The current segment
    and the set of references each get one latent budget per sample.
 2. The latents of all segments of a sample plus `horizon` action slots go through
    one full-attention transformer.
@@ -11,7 +11,7 @@ Trunk cost does not depend on reference length, and the latents of a reference
 do not depend on the current segment, so deployment encodes a reference once.
 
 Token facts: frame offset (action slot k is offset +k), camera, segment kind;
-plus what a token needs to be read at all (modality, patch position, byte position).
+plus what a token needs to be read at all (modality, patch position, token position).
 """
 from collections import defaultdict
 from contextlib import nullcontext
@@ -22,8 +22,11 @@ from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 import torch.nn.functional as F
 
+from loom_policy import gemma
 from loom_policy.data import REFERENCE
 from loom_policy.geometry import FEATURE_DIM, STATE_DIM
+
+IMAGE, STATE, TEXT = range(3)
 
 
 def pad_groups(values, group, count):
@@ -88,18 +91,13 @@ class LoomPolicy(nn.Module):
         parameter = lambda *shape: nn.Parameter(torch.randn(*shape) * 0.02)
 
         # Tokens.
-        self.vision = None
-        if config.variant == 'loom':
-            patches = (config.image_size[0] // config.patch) * (config.image_size[1] // config.patch)
-            self.patch = nn.Conv2d(3, dim, config.patch, config.patch)
-            self.patch_position = parameter(patches, dim)
-        else:
-            from loom_policy import gemma
-            self.vision = gemma.GemmaVision(dim)
+        self.vision = gemma.GemmaVision(dim)
+        self.trunk = gemma.GemmaBackbone()
+        width = self.trunk.config.hidden_size
         input_dim = STATE_DIM if config.absolute_state else FEATURE_DIM
         self.state = nn.Sequential(nn.Linear(input_dim, dim), nn.GELU(), nn.Linear(dim, dim))
-        self.byte = nn.Embedding(256, dim)
-        self.byte_position = nn.Embedding(config.max_text_bytes, dim)
+        self.text_project = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, dim))
+        self.text_position = nn.Embedding(config.max_text_tokens, dim)
         self.offset = FrameOffset(dim)
         self.modality, self.camera, self.kind = nn.Embedding(3, dim), nn.Embedding(3, dim), nn.Embedding(2, dim)
 
@@ -115,20 +113,11 @@ class LoomPolicy(nn.Module):
         self.latent_kind = nn.Embedding(2, dim)
         self.slot = parameter(dim)
         self.prefix_proj = nn.Linear(FEATURE_DIM, dim)
-        if config.variant == 'gemma_vision_backbone':
-            self.trunk = gemma.GemmaBackbone()
-            width = self.trunk.config.hidden_size
-            self.trunk_in = nn.Linear(dim, width)
-        else:
-            width = config.trunk_dim
-            self.trunk_in = nn.Identity() if dim == width else nn.Linear(dim, width)
-            self.trunk = nn.ModuleList(Block(width, config.trunk_heads) for _ in range(config.trunk_layers))
-            self.trunk_norm = nn.LayerNorm(width)
+        self.trunk_in = nn.Linear(dim, width)
         self.head = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, FEATURE_DIM))
 
-        if self.vision is not None and load_gemma and config.gemma_weights and not self.slot.is_meta:
-            backbone = self.trunk if config.variant == 'gemma_vision_backbone' else None
-            gemma.load_weights(config.gemma_weights, self.vision, backbone)
+        if load_gemma and not self.slot.is_meta:
+            gemma.load_weights(config.gemma_weights, self.vision, self.trunk)
 
         for group, size in (('input', input_dim), ('action', FEATURE_DIM)):
             for suffix, default in (('center', 0.), ('scale', 1.)):
@@ -153,43 +142,23 @@ class LoomPolicy(nn.Module):
                 groups[REFERENCE, count + (rank < extra)].append(index)
         return groups
 
-    def embed_patches(self, pixels):
-        """uint8 [N, 3, H, W] -> [N, H / patch, W / patch, dim].
-
-        The stride-patch convolution as one matmul over flattened patches: the same weights, without
-        cuDNN selecting kernels for every new image shape."""
-        patch = self.config.patch
-        pixels = (pixels.float() / 127.5 - 1).unflatten(2, (-1, patch)).unflatten(4, (-1, patch))
-        return F.linear(pixels.permute(0, 2, 4, 1, 3, 5).flatten(3), self.patch.weight.flatten(1), self.patch.bias)
-
-    def image_tokens(self, pixels):
-        if self.vision is not None:
-            return self.vision(pixels)
-        image = self.embed_patches(pixels)
-        position = self.patch_position
-        base_grid = tuple(size // self.config.patch for size in self.config.image_size)
-        if image.shape[1:3] != base_grid:
-            grid = position.T.reshape(1, self.config.dim, *base_grid)
-            position = F.interpolate(grid, size=image.shape[1:3], mode='bicubic',
-                                     align_corners=False).flatten(2)[0].T
-        return image.flatten(1, 2) + position
-
     def encode(self, batch):
         """One [query count, dim] tensor per segment, in input order."""
         kind = batch['seg_kind']
         tokens, group = [], []
         for views in batch['image_groups']:
-            image = self.image_tokens(views['pixels'])
-            fact = self.offset(views['off']) + self.camera(views['cam']) + self.modality.weight[0]
+            image = self.vision(views['pixels'])
+            fact = self.offset(views['off']) + self.camera(views['cam']) + self.modality.weight[IMAGE]
             tokens.append((image + fact[:, None]).flatten(0, 1))
             group.append(views['seg'].repeat_interleave(image.shape[1]))
         state = (batch['state'] - self.input_center) / self.input_scale
-        tokens.append(self.state(state) + self.offset(batch['st_off']) + self.modality.weight[1])
+        tokens.append(self.state(state) + self.offset(batch['st_off']) + self.modality.weight[STATE])
         group.append(batch['st_seg'])
-        if 'text' in batch:
-            tokens.append(self.byte(batch['text']) + self.byte_position(batch['txt_pos'])
-                          + self.offset(batch['txt_off']) + self.modality.weight[2])
-            group.append(batch['txt_seg'])
+        # Empty text tensors keep the same parameters in the graph on every DDP rank.
+        words = self.trunk.embed_tokens(batch['text'])
+        tokens.append(self.text_project(words) + self.text_position(batch['txt_pos'])
+                      + self.offset(batch['txt_off']) + self.modality.weight[TEXT])
+        group.append(batch['txt_seg'])
         group = torch.cat(group)
         tokens = torch.cat(tokens) + self.kind(kind)[group]
 
@@ -238,11 +207,7 @@ class LoomPolicy(nn.Module):
             content = torch.where(prefix_mask[..., None], self.prefix_proj(prefix_norm), content)
         slots = content + self.offset(torch.arange(1, horizon + 1, device=latents.device))
         x = self.trunk_in(torch.cat((latents, slots), 1))
-        if self.config.variant == 'gemma_vision_backbone':
-            return self.head(self.trunk(x, mask=mask)[:, -horizon:])
-        for layer in self.trunk:
-            x = layer(x, mask=mask)
-        return self.head(self.trunk_norm(x[:, -horizon:]))
+        return self.head(self.trunk(x, mask=mask)[:, -horizon:])
 
     def forward(self, batch):
         """Collated batch -> (L1 loss in normalized space, actions [B, horizon, 20] in feature units)."""
