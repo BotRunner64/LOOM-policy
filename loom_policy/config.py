@@ -33,6 +33,8 @@ class Config:
     warmup_epochs: float = 0.005
     decay_epochs: float = 0.1
     lr: float = 3e-4
+    vision_lr: float | None = None
+    backbone_lr: float | None = None
     weight_decay: float = 0.05
     adam_beta2: float = 0.999
     grad_clip: float = 1.0
@@ -41,9 +43,17 @@ class Config:
     stats_samples: int = 2000        # samples used to estimate the normalization statistics
     log_every: int = 50
     save_every: int = 1000
+    milestone_every: int = 0
+    keep_previous_after_decay: bool = False
+    val_every: int = 0
+    val_samples: int = 8192
 
     def __post_init__(self):
         self.image_size = tuple(self.image_size)
+        if min(self.log_every, self.save_every, self.val_samples) < 1 or min(self.val_every, self.milestone_every) < 0:
+            raise ValueError('Invalid log, checkpoint or validation interval/count')
+        if any(rate is not None and not 0 < rate < 1 for rate in (self.lr, self.vision_lr, self.backbone_lr)):
+            raise ValueError('Learning rates must be in (0, 1)')
         if self.patch != 16:
             raise ValueError('Gemma 4 E2B requires patch=16')
         if not isinstance(self.gemma_weights, str) or not self.gemma_weights:

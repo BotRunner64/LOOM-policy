@@ -57,5 +57,42 @@ def main(argv=None, *, prog=None):
         print(json.dumps({'refs': refs, **evaluate(model, samples, args.batches, args.batch_size, device)}))
 
 
+def validation_loader(samples, count, batch_size, rank, world):
+    """Shard a repeatable sample without replacement. No padding or duplicate windows."""
+    n = int(samples.cumulative[-1])
+    anchors = np.random.default_rng(samples.seed).choice(n, min(n, count), replace=False)
+    indices = [(i, int(anchors[i])) for i in range(rank, len(anchors), world)]
+    workers = min(2, samples.config.workers)
+    return torch.utils.data.DataLoader(samples, sampler=indices, batch_size=batch_size,
+                                       collate_fn=collate, num_workers=workers, persistent_workers=workers > 0)
+
+
+@torch.no_grad()
+def validation_metrics(model, loader, device):
+    """Evaluate the underlying model so ranks can have uneven numbers of batches."""
+    previous = model.training
+    model.eval()
+    totals = np.zeros(5, dtype=np.float64)
+    try:
+        for batch in loader:
+            target = batch['target'].numpy()
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == 'cuda'):
+                loss, actions = model(batch_to(batch, device))
+            err = errors(actions.cpu().numpy(), target)
+            totals += len(target) * np.array([loss.item(), err['translation_m'] * 1000,
+                                             err['rotation_deg'], err['gripper'], 1.])
+    finally:
+        model.train(previous)
+    if torch.distributed.is_initialized():
+        values = torch.as_tensor(totals, device=device)
+        torch.distributed.all_reduce(values)
+        totals = values.cpu().numpy()
+    if not np.isfinite(totals).all() or totals[-1] == 0:
+        raise ValueError(f'Invalid validation totals: {totals}')
+    keys = ('action_l1', 'translation_mm', 'rotation_deg', 'gripper')
+    return {**{f'val/rebot_{k}': float(v / totals[-1]) for k, v in zip(keys, totals[:-1], strict=True)},
+            'val/samples': int(totals[-1])}
+
+
 if __name__ == '__main__':
     main()

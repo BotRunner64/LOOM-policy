@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 from dataclasses import replace
 from pathlib import Path
 import subprocess
@@ -34,6 +35,36 @@ def test_pretrained_packing_initialization(config):
             if name == 'text_position.weight':
                 expected = expected[:64]
             torch.testing.assert_close(weight, expected)
+
+
+def test_sdpa_override_scoped_to_invocation(tmp_path, monkeypatch):
+    previous = torch.backends.cuda.cudnn_sdp_enabled()
+    observed = []
+
+    def probe(*args):
+        observed.append(torch.backends.cuda.cudnn_sdp_enabled())
+        if len(observed) == 2:
+            raise RuntimeError('aborted training')
+
+    monkeypatch.setattr(train, 'train', probe)
+    args = ['--data', 'unused', '--output', str(tmp_path)]
+    train.main([*args, '--no-cudnn-sdpa'])
+    assert torch.backends.cuda.cudnn_sdp_enabled() == previous
+    with pytest.raises(RuntimeError, match='aborted training'):
+        train.main([*args, '--no-cudnn-sdpa', '--cudnn-sdpa'])
+    assert torch.backends.cuda.cudnn_sdp_enabled() == previous
+    train.main(args)
+    assert observed == [False, True, previous]
+
+
+@pytest.mark.parametrize('flags', [
+    ['--compile-warmup-steps', '2'],
+    ['--compile-gemma', '--compile-warmup-steps', '0'],
+])
+def test_invalid_compile_warmup(tmp_path, flags, capsys):
+    with pytest.raises(SystemExit):
+        train.main(['--data', 'unused', '--output', str(tmp_path), *flags])
+    assert 'requires --compile-gemma and a positive step count' in capsys.readouterr().err
 
 
 def test_gbs128_partitions():
@@ -95,9 +126,13 @@ def test_wsd_changed_world_resume(dataset, tmp_path, config):
     config.horizon, config.epochs = 51, 3
     config.warmup_epochs, config.decay_epochs = 0.6, 0.5
     config.log_every = 1
+    config.val_every, config.val_samples = 4, 7
+    config.vision_lr, config.backbone_lr = 1e-5, 3e-5
+    val = tmp_path / 'validation' / 'rebot' / dataset.name
+    shutil.copytree(dataset, val)
     config_path = tmp_path / 'wsd.json'
     config_path.write_text(json.dumps(config.to_dict()))
-    common = ['--data', str(dataset), '--config', str(config_path)]
+    common = ['--data', str(dataset), '--val-data', str(val), '--config', str(config_path)]
     python = [sys.executable]
     env = {**os.environ, 'CUDA_VISIBLE_DEVICES': '', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'}
     def job(run_dir, ranks, *extra):
@@ -108,7 +143,7 @@ def test_wsd_changed_world_resume(dataset, tmp_path, config):
 
     control, resumed = tmp_path / 'control', tmp_path / 'resumed'
     job(control, 1, '--wsd-end-epoch', '2')
-    job(resumed, 2, '--micro-batch-size', '1', '--stop-at-epoch', '1')
+    job(resumed, 2, '--bucket-resolution', '--micro-batch-size', '1', '--stop-at-epoch', '1')
     job(resumed, 1, '--wsd-end-epoch', '2')
     a, b = [torch.load(d / 'last.pt', weights_only=True) for d in (control, resumed)]
     assert a['consumed_samples'] == b['consumed_samples'] == 20
@@ -116,6 +151,13 @@ def test_wsd_changed_world_resume(dataset, tmp_path, config):
     for name, weight in a['model'].items():
         torch.testing.assert_close(b['model'][name], weight, atol=2e-5, rtol=1e-4)
     records = [json.loads(line) for line in (resumed / 'metrics.jsonl').read_text().splitlines()]
+    for record in records:
+        assert record['samples_per_s_per_gpu'] == record['samples_per_s'] / record['world_size']
+        assert record['step_end_utc'] > 0
+    reference = [json.loads(line) for line in (control / 'metrics.jsonl').read_text().splitlines()]
+    for i in (3, 7):
+        assert records[i]['val/samples'] == 7
+        assert records[i]['val/rebot_action_l1'] == pytest.approx(reference[i]['val/rebot_action_l1'], abs=1e-5)
     assert b['epoch_size'] == 10 and b['config']['epochs'] == 2
     assert [r['global_batch_size'] for r in records] == [3, 3, 3, 1] * 2
     np.testing.assert_allclose([r['epoch'] for r in records], [.3, .6, .9, 1, 1.3, 1.6, 1.9, 2])
@@ -247,3 +289,119 @@ def test_train_resume_evaluate_and_act(dataset, tmp_path, config, monkeypatch):
     policy.set_references([reference, reference])
     assert [len(x) for x in policy.references] == [2, 2]
     assert policy.act(states[[20, 23]], images, cameras, 'pick the cup').shape == (8, 26)
+
+
+def test_robot_training(dataset, config, tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    preset = Path(__file__).parents[1] / 'configs/robot_pretrain_gbs4096.json'
+    plan = Config.load(preset)
+    assert plan.max_refs == 0 and plan.global_batch_size == 4096
+    config = replace(config, max_refs=0, global_batch_size=3, horizon=51,
+                     keep_previous_after_decay=True,
+                     val_every=2, val_samples=7, save_every=2, milestone_every=2,
+                     vision_lr=plan.vision_lr, backbone_lr=plan.backbone_lr)
+    val = tmp_path / 'validation' / 'rebot' / dataset.name
+    shutil.copytree(dataset, val)
+    root = tmp_path / 'output'
+    root.mkdir()
+    cfg = tmp_path / 'cfg.json'
+    cfg.write_text(json.dumps(config.to_dict()))
+    args = ['--data', str(dataset), '--val-data', str(val), '--config', str(cfg), '--output', str(root)]
+    with pytest.raises(SystemExit):
+        train.main([*args, '--val-data', str(dataset)])
+    (root / 'STOP').touch()
+    train.main(args)
+    assert not (root / 'STOP').exists()
+    assert torch.load(root / 'last.pt', weights_only=True)['step'] == 1
+    train.main([*args, '--stop-at-step', '2'])
+    train.main(args)
+    ckpt = torch.load(root / 'last.pt', weights_only=True)
+    assert ckpt['step'] == 4
+    groups = ckpt['optimizer']['param_groups']
+    assert [g['initial_lr'] for g in groups] == [config.lr, config.vision_lr, config.backbone_lr]
+    best = torch.load(root / 'best_rebot.pt', weights_only=True)
+    assert 'optimizer' not in best and best['step'] == ckpt['best_rebot']['step']
+    model = load_model(root / 'milestones/step_000002.pt', 'cpu')
+    assert model.config.max_refs == 0
+    records = [json.loads(line) for line in (root / 'metrics.jsonl').read_text().splitlines()]
+    scores = [r['val/rebot_action_l1'] for r in records if r.get('val/samples') == 7]
+    assert len(scores) == 2 and min(scores) == ckpt['best_rebot']['loss']
+    assert (root / 'pre_decay.pt').exists() and (root / 'previous.pt').exists()
+
+
+def test_resolution_buckets_keep_draws_and_prefixes(dataset, config):
+    samples = Samples([dataset], config, num_refs=0)
+    n = int(samples.cumulative[-1])
+    layout = train.BatchLayout(23, n)
+    keys = samples.resolution_keys()
+    np.testing.assert_array_equal(keys([0, n - 1]), [0, 0])
+    def bucket(anchors):
+        return anchors % 3
+    for rank in range(3):
+        for step in range(layout.steps_per_epoch):
+            args = (step, step + 1, 3, rank, 3, config.seed)
+            original = list(layout.index_batches(*args))
+            grouped = list(layout.index_batches(*args, bucket_key=bucket))
+            assert list(map(len, grouped)) == list(map(len, original))
+            expected = sorted(sum(original, []), key=lambda x: bucket(x[1]))
+            assert sum(grouped, []) == expected
+            rng = np.random.default_rng([config.seed, step, 1])
+            prefix = rng.integers(5, size=23)
+            for group in grouped:
+                batch = collate(samples.__getitems__(group))
+                lengths = prefix[batch['position'].numpy() - layout.cursor(step)]
+                assert lengths.tolist() == [prefix[pos % 23] for pos, _ in group]
+
+
+def test_bucketed_update_preserves_masked_loss_and_gradients(dataset, config):
+    config.max_refs = 0
+    samples = Samples([dataset], config)
+    layout = train.BatchLayout(13, int(samples.cumulative[-1]))
+    model = LoomPolicy(config).train()
+    position = layout.cursor(1)
+    prefix = np.random.default_rng([config.seed, 1, 1]).integers(config.max_prefix_len + 1, size=13)
+    total = 13 * config.horizon - int(prefix.sum())
+
+    def update(bucket_key):
+        model.zero_grad(set_to_none=True)
+        value, order = 0., []
+        for group in layout.index_batches(1, 2, 1, 0, 4, config.seed, bucket_key):
+            batch = collate(samples.__getitems__(group), reader_patch=config.patch)
+            indices = batch.pop('position').numpy() - position
+            order.extend(indices)
+            lengths = prefix[indices]
+            batch['prefix_lengths'] = torch.from_numpy(lengths)
+            loss, _ = model(batch)
+            loss = loss * ((len(group) * config.horizon - int(lengths.sum())) / total)
+            loss.backward()
+            value += loss.detach().item()
+        return order, value, [p.grad for p in model.parameters()]
+
+    before, loss, grads = update(None)
+    after, bucket_loss, bucket_grads = update(lambda anchors: anchors % 3)
+    assert after != before and sorted(after) == before
+    assert bucket_loss == pytest.approx(loss, abs=1e-6)
+    torch.testing.assert_close(bucket_grads, grads, atol=1e-5, rtol=1e-4)
+
+
+def test_global_resolution_buckets_keep_epoch_order_and_placeholders():
+    layout = train.BatchLayout(64, 129)
+    bucket = lambda ids: ids % 4
+    for world, cap in [(1, 16), (2, 8), (4, 4), (8, 4)]:
+        def batches(start, stop, key):
+            return [list(layout.index_batches(start, stop, world, r, cap, 42, key)) for r in range(world)]
+
+        baseline = batches(0, 3, None)
+        optimized = batches(0, 3, bucket)
+        resumed = batches(1, 3, bucket)
+        rounds = 64 // (world * cap)
+        for rank, groups in enumerate(optimized):
+            assert groups[rounds:] == resumed[rank]
+            assert groups[-1] == baseline[rank][-1]  # same tail draw and zero-weight placeholders
+        for step in range(2):
+            def collect(shards):
+                return [entry for i in range(step * rounds, (step + 1) * rounds)
+                        for rank in range(world) for entry in shards[rank][i]]
+            before, after = collect(baseline), collect(optimized)
+            assert after == sorted(before, key=lambda item: (bucket(item[1]), item[0]))
+            assert len({anchor for _, anchor in after}) == 64

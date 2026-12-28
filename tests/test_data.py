@@ -194,3 +194,23 @@ def test_each_camera_decodes_from_its_own_keyframe():
     assert first_keyframes(keyframe, 10, 10).tolist() == [10, 10]
     with pytest.raises(ValueError, match='keyframe'):
         first_keyframes(keyframe, 11, 11)
+
+
+def test_sharded_export_and_inventory(dataset, tmp_path):
+    import json
+    root = tmp_path / 'export'
+    layout = root / 'source' / 'piece' / dataset.name
+    shutil.copytree(dataset, layout)
+    inventory = tmp_path / 'layouts.json'
+    inventory.write_text(json.dumps([{'path': str(layout)}]))
+    assert find_datasets([root]) == find_datasets([inventory]) == [layout]
+
+
+def test_node_cache(dataset, config, tmp_path):
+    expected = Samples([dataset], config, num_refs=0)
+    for _ in range(2):
+        cached = Samples([dataset], config, num_refs=0, node_cache=tmp_path / 'node')
+        assert not cached.sources[0].states.flags.writeable
+        for i in (0, 5, 49):
+            a, b = expected[(i, i)], cached[(i, i)]
+            torch.testing.assert_close(a, b)

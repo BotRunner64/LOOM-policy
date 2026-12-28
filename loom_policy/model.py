@@ -142,6 +142,14 @@ class LoomPolicy(nn.Module):
                 groups[REFERENCE, count + (rank < extra)].append(index)
         return groups
 
+    def _read(self, padded, mask, count):
+        read = self.latents[:count].expand(len(padded), -1, -1)
+        for cross, *layers in self.reader:
+            read = cross(read, padded, mask)
+            for layer in layers:
+                read = layer(read)
+        return self.reader_norm(read).unbind()
+
     def encode(self, batch):
         """One [query count, dim] tensor per segment, in input order."""
         kind = batch['seg_kind']
@@ -150,7 +158,8 @@ class LoomPolicy(nn.Module):
             image = self.vision(views['pixels'])
             fact = self.offset(views['off']) + self.camera(views['cam']) + self.modality.weight[IMAGE]
             tokens.append((image + fact[:, None]).flatten(0, 1))
-            group.append(views['seg'].repeat_interleave(image.shape[1]))
+            if 'reader_index' not in batch:
+                group.append(views['seg'].repeat_interleave(image.shape[1]))
         state = (batch['state'] - self.input_center) / self.input_scale
         tokens.append(self.state(state) + self.offset(batch['st_off']) + self.modality.weight[STATE])
         group.append(batch['st_seg'])
@@ -158,6 +167,11 @@ class LoomPolicy(nn.Module):
         words = self.trunk.embed_tokens(batch['text'])
         tokens.append(self.text_project(words) + self.text_position(batch['txt_pos'])
                       + self.offset(batch['txt_off']) + self.modality.weight[TEXT])
+        if 'reader_index' in batch:
+            index = batch['reader_index']
+            mask = index >= 0
+            padded = torch.cat(tokens)[index] + self.kind(kind)[:, None]
+            return self._read(padded.masked_fill(~mask[..., None], 0), mask, self.config.num_latents)
         group.append(batch['txt_seg'])
         group = torch.cat(group)
         tokens = torch.cat(tokens) + self.kind(kind)[group]
@@ -172,12 +186,7 @@ class LoomPolicy(nn.Module):
             local_group = renumber[group]
             chosen = local_group >= 0
             padded, mask = pad_groups(tokens[chosen], local_group[chosen], len(indices))
-            read = self.latents[:count].expand(len(indices), -1, -1)
-            for cross, *layers in self.reader:
-                read = cross(read, padded, mask)
-                for layer in layers:
-                    read = layer(read)
-            for index, result in zip(indices, self.reader_norm(read).unbind(), strict=True):
+            for index, result in zip(indices, self._read(padded, mask, count), strict=True):
                 latents[index] = result
         return tuple(latents)
 
@@ -211,7 +220,7 @@ class LoomPolicy(nn.Module):
 
     def forward(self, batch):
         """Collated batch -> (L1 loss in normalized space, actions [B, horizon, 20] in feature units)."""
-        samples = int(batch['seg_sample'].max()) + 1
+        samples = len(batch['target']) if 'target' in batch else int(batch['seg_sample'].max()) + 1
         target = None
         prefix_norm = prefix_mask = None
         if 'target' in batch:

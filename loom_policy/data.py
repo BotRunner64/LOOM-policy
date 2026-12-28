@@ -33,15 +33,20 @@ LOADER_THREADS = 16    # threads of each DataLoader worker reading the samples o
 
 
 def find_datasets(paths):
-    """Dataset roots at or up to two levels below the given paths (export root / source / layout)."""
-    roots = []
+    """Read a layouts.json inventory or discover export / source / [piece /] layout."""
+    roots = {}
     for path in map(Path, paths):
-        found = [p.parents[1] for pattern in ('meta/info.json', '*/meta/info.json', '*/*/meta/info.json')
-                 for p in sorted(path.glob(pattern))]
+        if path.is_file() and path.suffix == '.json':
+            found = [Path(entry['path']) for entry in json.loads(path.read_text())]
+            if len(set(found)) != len(found):
+                raise ValueError(f'{path}: duplicate dataset in inventory')
+        else:
+            found = [p.parents[1] for depth in range(4)
+                     for p in sorted(path.glob('*/' * depth + 'meta/info.json'))]
         if not found:
             raise ValueError(f'{path}: no dataset (meta/info.json) found')
-        roots += [root for root in found if root not in roots]
-    return roots
+        roots.update(dict.fromkeys(found))
+    return list(roots)
 
 
 def rgb_size(height, width, size, patch):
@@ -251,9 +256,9 @@ class Source:
         return f"{self.root.parent.name}/{self.root.name}/{row.get('episode_id', row['episode_index'])}"
 
     def frames(self, episode):
-        """States [N, 26] float64 of one episode."""
+        """View of one episode. Geometry converts just the selected rows to float64."""
         start, stop = self.offsets[episode], self.offsets[episode + 1]
-        return self.states[start:stop].astype(np.float64)
+        return self.states[start:stop]
 
     def texts(self, episode, frames):
         """Emit the goal once and each step at its first observed frame."""
@@ -314,7 +319,7 @@ def make_segment(kind, features, offsets, texts, images, cameras, tokenizer, max
     return segment
 
 
-def collate(samples):
+def collate(samples, *, reader_patch=None):
     """Flatten samples into token groups; every token names its segment, every segment its sample."""
     image_groups = defaultdict(list)
     parts = {key: [] for key in ('state', 'st_seg', 'st_off',
@@ -346,6 +351,20 @@ def collate(samples):
                                       'off': torch.tensor(offsets), 'cam': torch.tensor(cameras)})
     if 'target' in samples[0]:
         batch['target'] = torch.stack([sample['target'] for sample in samples])
+    if 'position' in samples[0]:
+        batch['position'] = torch.tensor([sample['position'] for sample in samples])
+    if reader_patch and index == len(samples) and all(s['segments'][0]['kind'] == CURRENT for s in samples):
+        # One segment per sample. Prepare the gather on workers so the GPU never has
+        # to synchronize with the host to determine a padded length or segment IDs.
+        groups = []
+        for views in batch['image_groups']:
+            h, w = views['pixels'].shape[-2:]
+            groups.append(np.repeat(views['seg'].numpy(), (h // reader_patch) * (w // reader_patch)))
+        ids = np.concatenate([*groups, batch['st_seg'].numpy(), batch['txt_seg'].numpy()])
+        sizes = np.bincount(ids, minlength=index)
+        gather = np.full((index, sizes.max()), -1, dtype=np.int64)
+        gather[np.arange(sizes.max()) < sizes[:, None]] = np.argsort(ids, kind='stable')
+        batch['reader_index'] = torch.from_numpy(gather)
     return batch
 
 
@@ -365,11 +384,18 @@ class Samples(torch.utils.data.Dataset):
     (<packed>/<source>/<layout> for each root) whose videos are read instead of the MP4s.
     """
 
-    def __init__(self, roots, config, seed=0, num_refs=None, images=True, packed=None, tokenizer=None):
+    def __init__(self, roots, config, seed=0, num_refs=None, images=True, packed=None, tokenizer=None,
+                 node_cache=None):
         self.config, self.seed, self.num_refs, self.with_images = config, seed, num_refs, images
         self.tokenizer = tokenizer if tokenizer is not None else load_tokenizer(config.gemma_weights)
         self._pool = self._pool_pid = None
-        self.sources = [Source(root, packed_directory(packed, root) if packed and images else None) for root in roots]
+        if node_cache:
+            from loom_policy.cache import node_sources
+            if packed:
+                raise ValueError('The node cache is for MP4 exports only')
+            self.sources = node_sources(roots, node_cache)
+        else:
+            self.sources = [Source(root, packed_directory(packed, root) if packed and images else None) for root in roots]
         # Reference segments are windows of the other episodes of the same dataset.
         self.references = [[(episode, row['length']) for episode, row in enumerate(source.episodes)]
                            for source in self.sources]
@@ -379,6 +405,17 @@ class Samples(torch.utils.data.Dataset):
             raise ValueError(f'No episodes longer than {config.horizon} frames')
         # Every frame t with a full horizon after it is equally likely.
         self.cumulative = np.cumsum([length - config.horizon for _, _, length in self.episodes])
+
+    def resolution_keys(self):
+        """Map anchor IDs to resized camera layouts without an entry for every frame."""
+        layouts, codes = {}, []
+        for source in self.sources:
+            features = source.info['features']
+            sizes = tuple(rgb_size(*features[f'observation.images.{CAMERAS[c]}']['shape'][:2],
+                                   self.config.image_size, self.config.patch) for c in source.cameras)
+            codes.append(layouts.setdefault(sizes, len(layouts)))
+        by_episode = np.asarray([codes[i] for i, _, _ in self.episodes], dtype=np.int32)
+        return lambda anchors: by_episode[np.searchsorted(self.cumulative, anchors, side='right')]
 
     def segment(self, kind, number, episode, end, count):
         """Up to `count` observed frames, obs_stride apart, ending at frame `end`."""
@@ -421,7 +458,9 @@ class Samples(torch.utils.data.Dataset):
 
     def __getitem__(self, index):
         position, anchor = index
-        return self.sample(np.random.default_rng([self.seed, position]), anchor=anchor)
+        sample = self.sample(np.random.default_rng([self.seed, position]), anchor=anchor)
+        sample['position'] = position
+        return sample
 
     def __getitems__(self, indices):
         """Load a batch with threads: reading a sample mostly waits on file IO, not on the CPU."""

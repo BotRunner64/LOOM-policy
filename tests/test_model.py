@@ -108,3 +108,21 @@ def test_missing_text_keeps_embedding_in_training_graph(dataset, config):
     assert actions.isfinite().all()
     loss.backward()
     assert model.trunk.embed_tokens.weight.grad.count_nonzero() == 0
+
+
+def test_current_reader_gather_matches_dynamic_padding(dataset, config):
+    model, drawn = make(dataset, config, [0, 0, 0])
+    drawn[0]['segments'][0]['texts'] = []
+    drawn[1]['segments'][0]['images'][0].pop()
+    drawn[1]['segments'][0]['cameras'].pop()
+    for views in drawn[1]['segments'][0]['images'][1:]:
+        views.pop()
+    model.train()
+    def run(patch):
+        batch = collate(drawn, reader_patch=patch)
+        batch['prefix_lengths'] = torch.tensor([4, 0, 2])
+        model.zero_grad(set_to_none=True)
+        loss, actions = model(batch)
+        loss.backward()
+        return loss.detach(), actions.detach(), [p.grad for p in model.parameters()]
+    torch.testing.assert_close(run(config.patch), run(None), atol=1e-5, rtol=1e-4)
