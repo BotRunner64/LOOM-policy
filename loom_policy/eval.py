@@ -7,7 +7,7 @@ import torch
 from tokenizers import Tokenizer
 
 from loom_policy.config import Config
-from loom_policy.data import Samples, batch_to, collate, find_datasets
+from loom_policy.data import Samples, batch_to, collate
 from loom_policy.geometry import errors
 from loom_policy.model import LoomPolicy
 
@@ -42,18 +42,21 @@ def evaluate(model, samples, batches, batch_size, device):
 def main(argv=None, *, prog=None):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('--checkpoint', required=True)
-    parser.add_argument('--data', nargs='+', required=True, help='dataset roots or folders of them')
+    parser.add_argument('--data', required=True, help='evaluation catalog.parquet')
+    parser.add_argument('--pairs', help='external trajectory demo or calibration pairs for catalog input')
     parser.add_argument('--packed', help='packed export folder (loom-data pack) to read videos from')
     parser.add_argument('--refs', type=int, nargs='+', default=[0], help='numbers of reference segments to evaluate (default: 0)')
     parser.add_argument('--batches', type=int, default=32)
     parser.add_argument('--batch-size', type=int, default=16)
     args = parser.parse_args(argv)
+    from loom_data.catalog import Catalog
+
+    catalog = Catalog(args.data)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model = load_model(args.checkpoint, device)
-    roots = find_datasets(args.data)
     for refs in args.refs:
-        samples = Samples(roots, model.config, seed=model.config.seed, num_refs=refs, packed=args.packed,
-                          tokenizer=model.tokenizer)
+        samples = Samples(catalog, model.config, seed=model.config.seed, num_refs=refs, packed=args.packed,
+                          tokenizer=model.tokenizer, pairs=args.pairs)
         print(json.dumps({'refs': refs, **evaluate(model, samples, args.batches, args.batch_size, device)}))
 
 

@@ -42,7 +42,7 @@ frame. Flatten the matrix **by column** with `rotation.reshape(-1, order="F")`.
 | Left | `0:3` | `3:12` | `12` |
 | Right | `13:16` | `16:25` | `25` |
 
-The [data contract](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md)
+The [data contract](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/data/trajectory.md)
 uses 0 for closed and 1 for open. The Python wrapper does not clip predictions.
 
 For the **two-frame pretraining preset**, supply frames 110 and 120 for an

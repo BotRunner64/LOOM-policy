@@ -22,16 +22,30 @@ For a one-epoch run, use the [README commands](../README.md#train-and-evaluate).
 For training across sources with two observations, use the
 [pretraining preset](pretraining.md).
 
-**Data.** Replace `data/packing` with a [LOOM-data export](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md).
-`--data` accepts one or more layout, source or export directories. The loader
-looks for `meta/info.json` at the supplied level and up to two levels below it.
-It expects `loom-v1` at 30 Hz, a 26-value `observation.state` and at least
-one recognized camera. Use all three [ReBot views](inference.md#prepare-an-observation)
+**Data.** Pass one [LOOM-data catalog](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/catalog.md)
+to `--data`. Validation uses a separate catalog via `--val-data`. Use stable
+storage IDs across both catalogs so the loader can detect shared episodes.
+Each catalog selects all its trajectory layouts in order. The loader checks
+episode membership and lengths and converts IDs to array positions once at
+startup. Use all three [ReBot views](inference.md#prepare-an-observation)
 for the controller. At least one episode must have 51 or more frames.
 
-The loader reads only `annotations.parquet` for text. Each window receives
-the episode goal once, then each subtask at its first observed frame in the
-window. Missing labels add no tokens. Restart the loader after relabeling.
+LOOM-data reads the layout metadata and `annotations.parquet`. Each window
+receives the goal once, then each subtask at its first observed frame.
+Missing labels add no tokens. Restart the loader after relabeling.
+
+Resume with the same catalog, ordered pool and pair table. For a run started
+from a directory or a JSON list, resume with that run's original code snapshot
+and inputs. To reuse weights in a new catalog run, use `--init-from` and a
+fresh output directory.
+
+With `max_refs=0` no pair file is needed. For catalog reference sampling,
+pass `--pairs /data/pairing/demo.parquet --set max_refs=2`. Use one
+[relation](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/pairing.md)
+per file, either `demo` or `calibration`, with trajectories at both ends.
+The policy requires measured state for every reference. A target with no
+candidates receives no references during training. Evaluation with a fixed
+`--refs` count requires enough candidates for each sampled target.
 
 **Normalization.** The Packing preset points to a file in a sibling
 `openpi_rebot` checkout. Check that `rebot_quantile_stats` points to statistics
@@ -50,7 +64,7 @@ JSON values in one `--set key=value key=value` list.
 ```bash
 torchrun --standalone --nproc-per-node=8 -m loom_policy train \
   --config configs/rebot_packing_2b_gbs128_wsd.json \
-  --data data/packing --output runs/packing-wsd --stop-at-epoch 25 \
+  --data data/packing.parquet --output runs/packing-wsd --stop-at-epoch 25 \
   --set rebot_quantile_stats=null
 ```
 
@@ -65,7 +79,7 @@ first job above, this command trains **25 more epochs**, ending at epoch 50:
 
 ```bash
 torchrun --standalone --nproc-per-node=8 -m loom_policy train \
-  --data data/packing --output runs/packing-wsd --stop-at-epoch 50
+  --data data/packing.parquet --output runs/packing-wsd --stop-at-epoch 50
 ```
 
 Remove `--stop-at-epoch` to finish the plan. Do not run two trainers
@@ -120,7 +134,7 @@ continuing the original run:
 mkdir runs/packing-150 &&
   cp runs/packing-wsd/last.pt runs/packing-150/last.pt &&
   torchrun --standalone --nproc-per-node=8 -m loom_policy train \
-    --data data/packing --output runs/packing-150 --wsd-end-epoch 150
+    --data data/packing.parquet --output runs/packing-150 --wsd-end-epoch 150
 ```
 
 If the only checkpoint you have is already past epoch 90, you cannot use
@@ -129,7 +143,7 @@ it to extend the original 100-epoch schedule.
 ## Evaluate a checkpoint
 
 ```bash
-loom-policy eval --checkpoint runs/packing-wsd/last.pt --data data/packing
+loom-policy eval --checkpoint runs/packing-wsd/last.pt --data data/packing.parquet
 ```
 
 By default, [evaluation](../loom_policy/eval.py) samples 32 batches of 16
@@ -146,7 +160,8 @@ average errors across both arms and the entire horizon:
 Use separate held-out data to measure generalization. Training-set scores
 only measure fit, and neither measures closed-loop task success. To compare
 [reference counts](inference.md#cache-reference-demonstrations), add
-`--refs 0 1 2`. Each sampled dataset needs at least three episodes. Drawing
+`--pairs data/demo.parquet --refs 0 1 2`. Each sampled target needs at least
+two candidate references. Drawing
 references consumes random numbers, so the runs need not use identical
 windows even with the same seed. To test adaptation instead of open-loop
 fit, see the [matched trial design](policy.md#does-the-reference-help).

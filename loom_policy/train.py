@@ -20,7 +20,7 @@ from tokenizers import Tokenizer
 from torch.nn.parallel import DistributedDataParallel
 
 from loom_policy.config import Config
-from loom_policy.data import Samples, batch_to, collate, find_datasets, statistics
+from loom_policy.data import Samples, batch_to, collate, statistics
 from loom_policy.eval import validation_loader, validation_metrics
 from loom_policy.model import LoomPolicy
 
@@ -86,9 +86,15 @@ class BatchLayout:
 def epoch_data_id(samples):
     """Identify the ordered pools used to resolve current anchors and references on resume."""
     digest = hashlib.sha256()
-    for source, episodes in zip(samples.sources, samples.references, strict=True):
-        for episode, length in episodes:
-            digest.update(json.dumps([source.episode_id(episode), length]).encode() + b'\n')
+    digest.update(samples.namespace)
+    for source in samples.sources:
+        digest.update(np.asarray([len(source.episodes)], dtype='<i8').tobytes())
+        digest.update(source.catalog_ids.astype('<i8', copy=False).tobytes())
+        digest.update(np.diff(source.offsets).astype('<i8', copy=False).tobytes())
+    if samples.pairs is not None:
+        digest.update(samples.pairs.kind.encode())
+        digest.update(samples.pairs.offsets.tobytes())
+        digest.update(samples.pairs.candidates.tobytes())
     return digest.hexdigest()
 
 
@@ -173,9 +179,10 @@ def initialize_from_pretrained(model, checkpoint):
 
 def main(argv=None, *, prog=None):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
-    parser.add_argument('--data', nargs='+', required=True, help='dataset roots or folders of them')
+    parser.add_argument('--data', required=True, type=Path, help='training catalog.parquet')
+    parser.add_argument('--pairs', help='external trajectory demo or calibration pairs for catalog input')
     parser.add_argument('--node-cache', type=Path, help='fresh job-private directory shared by ranks on this node')
-    parser.add_argument('--val-data', nargs='+', help='held-out ReBot exports, required when val_every > 0')
+    parser.add_argument('--val-data', type=Path, help='held-out catalog.parquet for validation')
     parser.add_argument('--stop-at-step', type=int, help='absolute optimizer step at which to save and exit')
     parser.add_argument('--output', required=True, type=Path, help='run directory; resumed if it has last.pt')
     parser.add_argument('--packed', type=Path, help='packed export folder (loom-data pack) to read videos from; '
@@ -260,8 +267,12 @@ def train(args, parser, rank, world):
     if world > global_batch:
         parser.error('world size exceeds the planned global batch size')
     groups = micro_batches(global_batch, world, rank, cap)
-    roots = find_datasets(args.data)
-    val_roots = find_datasets(args.val_data) if args.val_data else []
+    from loom_data.catalog import Catalog
+
+    catalog = Catalog(args.data)
+    val_catalog = Catalog(args.val_data) if args.val_data else None
+    if val_catalog and catalog.overlaps(val_catalog):
+        parser.error('training and validation episodes overlap')
     initial = None
     if state is None and args.init_from:
         initial = torch.load(args.init_from, map_location='cpu', weights_only=True, mmap=True)
@@ -269,15 +280,14 @@ def train(args, parser, rank, world):
     tokenizer = None
     if state or initial:
         tokenizer = Tokenizer.from_str((state or initial)['tokenizer'])
-    train_samples = Samples(roots, config, seed=config.seed, packed=args.packed, tokenizer=tokenizer,
-                            node_cache=args.node_cache)
+    train_samples = Samples(catalog, config, seed=config.seed, packed=args.packed, tokenizer=tokenizer,
+                            node_cache=args.node_cache, pairs=args.pairs)
+    del catalog  # Workers only need the aligned integer arrays.
     validation, val_id = None, None
     best = state.get('best_rebot') if state else None
-    if val_roots:
-        held_out = Samples(val_roots, config, seed=config.seed, num_refs=0, tokenizer=train_samples.tokenizer)
-        held_ids = {source.episode_id(i) for source in held_out.sources for i in range(len(source.episodes))}
-        if any(source.episode_id(i) in held_ids for source in train_samples.sources for i in range(len(source.episodes))):
-            parser.error('training and validation episodes overlap')
+    if val_catalog:
+        held_out = Samples(val_catalog, config, seed=config.seed, num_refs=0, tokenizer=train_samples.tokenizer)
+        del val_catalog
         digest = hashlib.sha256(epoch_data_id(held_out).encode())
         for source in held_out.sources:
             digest.update(json.dumps(source.annotations).encode())
@@ -323,7 +333,7 @@ def train(args, parser, rank, world):
 
     torch.manual_seed(config.seed)
     # DDP broadcasts rank zero's normalization buffers when wrapping the model.
-    stats = statistics(roots, config, train_samples) if state is None and rank == 0 else None
+    stats = statistics(config, train_samples) if state is None and rank == 0 else None
     load_gemma = state is None and not args.init_from and rank == 0
     model = LoomPolicy(config, stats, load_gemma=load_gemma).to(device)
     if initial and rank == 0:
@@ -365,7 +375,7 @@ def train(args, parser, rank, world):
         tokenizer_json = train_samples.tokenizer.to_str()
         (args.output / 'config.json').write_text(json.dumps(config.to_dict(), indent=2) + '\n')
         print(f'{sum(p.numel() for p in model.parameters()) / 1e6:.1f}M parameters, '
-              f'{len(roots)} datasets, step {step}/{total_steps}', flush=True)
+              f'{len(train_samples.sources)} datasets, step {step}/{total_steps}', flush=True)
 
     def save(step, *, improved=False, full=True):
         payload = {'tokenizer': tokenizer_json, 'model': model.state_dict(),

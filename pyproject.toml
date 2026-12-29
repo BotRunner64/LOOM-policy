@@ -24,3 +24,4 @@ include = ["loom_policy*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["../LOOM-data/src"]

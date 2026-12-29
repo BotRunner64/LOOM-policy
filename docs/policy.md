@@ -32,7 +32,7 @@ inverse(G · base) · (G · target) = inverse(base) · target
 ```
 
 This lets datasets keep their own world origins and axes. They still need
-a [common definition of the hand frame](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md).
+a [common definition of the hand frame](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/data/trajectory.md).
 The [geometry test](../tests/test_geometry.py) rotates and translates an
 entire trajectory and checks that every relative target stays unchanged.
 
@@ -156,17 +156,16 @@ It never asks the model to reproduce the reference. The loss is the mean
 absolute error on normalized actions at unknown future slots. A reference
 is useful to that objective only insofar as it helps predict those targets.
 
-All shipped presets use `max_refs=0`. To exercise the reference path in a
-new [multi-dataset run](pretraining.md#launch-on-eight-gpus), add
-`--set max_refs=2`. The sampler draws a count from 0 through 2 and uses
-distinct other episodes from the same dataset, limited by availability.
-With zero references the policy must act on the current episode alone.
+All shipped presets use `max_refs=0`. To enable references in a new
+[multi-dataset run](pretraining.md#launch-on-eight-gpus), add
+`--pairs data/demo.parquet --set max_refs=2`. The sampler draws a count from
+0 through 2 and selects distinct candidates from the target's explicit
+pairs, limited by availability. A target without candidates uses only the
+current observation.
 
-**Same dataset is a proxy for same setup.** The sampler does not verify
-camera placement, robot configuration or task identity. If one dataset
-mixes camera mounts, an episode from the same dataset may give the wrong
-visual cue. If the current scene already reveals the setup, the policy
-may learn to ignore the reference.
+Pairs can cross layouts. Their producer must verify the intended relationship.
+For example, a calibration recording needs the same physical setup even when
+the short calibration task differs from the target task.
 
 ## Does the reference help?
 

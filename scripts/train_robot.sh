@@ -2,14 +2,14 @@
 # Run once per node. Reuse the same OUTPUT on resume. Each job gets fresh local state files.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-: "${DATA:?layouts.json}" "${VAL_DATA:?ReBot export}" "${OUTPUT:?fresh or resumed robot run}" "${GEMMA:?Gemma snapshot}"
+: "${DATA:?training catalog.parquet}" "${VAL_DATA:?validation catalog.parquet}" "${OUTPUT:?fresh or resumed robot run}" "${GEMMA:?Gemma snapshot}"
 py=${PYTHON:-python}
 export TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 HF_HUB_OFFLINE=1
 export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1
 export TORCHINDUCTOR_COMPILE_THREADS=${TORCHINDUCTOR_COMPILE_THREADS:-4}
 export PYTORCH_ALLOC_CONF=${PYTORCH_ALLOC_CONF:-expandable_segments:True}
 test -r "$DATA"
-test -d "$VAL_DATA"
+test -r "$VAL_DATA"
 if [[ ! -s "$OUTPUT/last.pt" ]]; then
     test -s "$GEMMA/model.safetensors" && test -s "$GEMMA/tokenizer.json" || exit 1
 fi
@@ -21,10 +21,10 @@ if (( ${PET_NNODES:-1} > 1 )); then
 fi
 cache_root=${CACHE_ROOT:-/dev/shm}
 "$py" - "$DATA" "$cache_root" <<'PY'
-import json, shutil, sys
-from pathlib import Path
-rows = json.loads(Path(sys.argv[1]).read_bytes())
-needed = sum(row['frames'] for row in rows) * 26 * 4 + 16 * 2**30
+import shutil, sys
+from loom_data.catalog import trajectory_frames
+frames = trajectory_frames(sys.argv[1])
+needed = frames * 26 * 4 + 16 * 2**30
 if shutil.disk_usage(sys.argv[2]).free < needed:
     sys.exit(f'Provide at least {needed / 2**30:.1f} GiB free on the node cache filesystem')
 PY

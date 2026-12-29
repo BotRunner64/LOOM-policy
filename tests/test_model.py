@@ -14,9 +14,9 @@ def test_pad_groups():
     assert mask.tolist() == [[True, True, False], [False] * 3, [True] * 3]
 
 
-def make(dataset, config, refs):
+def make(catalog, pairs, config, refs):
     torch.manual_seed(0)
-    samples = Samples([dataset], config)
+    samples = Samples(catalog, config, pairs=pairs)
     rng = np.random.default_rng(0)
     drawn = []
     for count in refs:
@@ -25,8 +25,8 @@ def make(dataset, config, refs):
     return LoomPolicy(config).eval(), drawn
 
 
-def test_forward_and_backward(dataset, config):
-    model, drawn = make(dataset, config, [0, 2, 1])
+def test_forward_and_backward(catalog, pairs, config):
+    model, drawn = make(catalog, pairs, config, [0, 2, 1])
     model.train()
     loss, actions = model(collate(drawn))
     assert actions.shape == (3, 8, 20) and loss.item() > 0
@@ -34,8 +34,8 @@ def test_forward_and_backward(dataset, config):
     assert all(p.grad is not None for p in model.parameters())
 
 
-def test_prefix_replaces_slot_content_and_only_suffix_is_supervised(dataset, config, monkeypatch):
-    model, drawn = make(dataset, config, [0, 1])
+def test_prefix_replaces_slot_content_and_only_suffix_is_supervised(catalog, pairs, config, monkeypatch):
+    model, drawn = make(catalog, pairs, config, [0, 1])
     model.train()
     batch = collate(drawn)
     model.action_center.fill_(0.5)
@@ -61,16 +61,16 @@ def test_prefix_replaces_slot_content_and_only_suffix_is_supervised(dataset, con
     torch.testing.assert_close(model(batch)[1], actions)
 
 
-def test_a_sample_does_not_depend_on_its_batch(dataset, config):
-    model, drawn = make(dataset, config, [0, 2, 1])
+def test_a_sample_does_not_depend_on_its_batch(catalog, pairs, config):
+    model, drawn = make(catalog, pairs, config, [0, 2, 1])
     with torch.no_grad():
         together = model(collate(drawn))[1]
         for i, sample in enumerate(drawn):
             torch.testing.assert_close(model(collate([sample]))[1][0], together[i], atol=1e-5, rtol=1e-4)
 
 
-def test_reference_changes_the_prediction_and_can_be_encoded_once(dataset, config):
-    model, (sample,) = make(dataset, config, [2])
+def test_reference_changes_the_prediction_and_can_be_encoded_once(catalog, pairs, config):
+    model, (sample,) = make(catalog, pairs, config, [2])
     current, references = sample['segments'][:1], sample['segments'][1:]
     with torch.no_grad():
         full = model(collate([sample]))[1]
@@ -84,9 +84,9 @@ def test_reference_changes_the_prediction_and_can_be_encoded_once(dataset, confi
         torch.testing.assert_close(split * model.action_scale + model.action_center, full, atol=1e-5, rtol=1e-4)
 
 
-def test_current_and_all_references_each_get_one_budget(dataset, config):
+def test_current_and_all_references_each_get_one_budget(catalog, pairs, config):
     config.num_latents = Config().num_latents
-    model, drawn = make(dataset, config, [0, 1, 2, 3])
+    model, drawn = make(catalog, pairs, config, [0, 1, 2, 3])
     batch = collate(drawn)
     with torch.no_grad():
         latents = model.encode(batch)
@@ -101,8 +101,8 @@ def test_current_and_all_references_each_get_one_budget(dataset, config):
     assert mask.sum(dim=1).tolist() == [n + config.horizon for n in (256, 512, 512, 512)]
 
 
-def test_missing_text_keeps_embedding_in_training_graph(dataset, config):
-    model, drawn = make(dataset, config, [0])
+def test_missing_text_keeps_embedding_in_training_graph(catalog, pairs, config):
+    model, drawn = make(catalog, pairs, config, [0])
     drawn[0]['segments'][0]['texts'] = []
     loss, actions = model.train()(collate(drawn))
     assert actions.isfinite().all()
@@ -110,8 +110,8 @@ def test_missing_text_keeps_embedding_in_training_graph(dataset, config):
     assert model.trunk.embed_tokens.weight.grad.count_nonzero() == 0
 
 
-def test_current_reader_gather_matches_dynamic_padding(dataset, config):
-    model, drawn = make(dataset, config, [0, 0, 0])
+def test_current_reader_gather_matches_dynamic_padding(catalog, pairs, config):
+    model, drawn = make(catalog, pairs, config, [0, 0, 0])
     drawn[0]['segments'][0]['texts'] = []
     drawn[1]['segments'][0]['images'][0].pop()
     drawn[1]['segments'][0]['cameras'].pop()

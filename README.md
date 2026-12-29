@@ -50,11 +50,14 @@ slots together. A regression head predicts the next 50 actions.
 
 ## Try it without a robot
 
-Run these tests from the repository root on CPU with synthetic episodes:
+Keep [LOOM-data](https://github.com/BotRunner64/LOOM-data) beside this checkout.
+Training, evaluation and tests import its reader directly. From the LOOM-policy
+root, set the path in each new shell and run the CPU tests on synthetic episodes.
 
 ```bash
 conda env create -f environment.yml
 conda activate loom-policy
+export PYTHONPATH="$PWD/../LOOM-data/src${PYTHONPATH:+:$PYTHONPATH}"
 python -m pytest -q tests/test_geometry.py tests/test_model.py -k 'relative or reference'
 ```
 
@@ -65,9 +68,8 @@ encoded references give the same result.
 
 ## Train and evaluate
 
-For a one-epoch ReBot baseline, replace `data/packing` with a
-[LOOM-data export](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md)
-and use a new output directory. A fresh run downloads the Gemma weights
+For a one-epoch ReBot baseline, [build a catalog](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/catalog.md)
+for the Packing export. Pass its path as `--data` and use a new output directory. A fresh run downloads the Gemma weights
 and tokenizer from Hugging Face. For offline training, append
 `--set 'gemma_weights="/path/to/gemma-4-E2B"'` with `model.safetensors`
 and `tokenizer.json` from the same snapshot in that directory.
@@ -77,8 +79,8 @@ Each checkpoint includes the tokenizer and model weights. An existing
 
 ```bash
 loom-policy train --config configs/rebot_observation.json \
-  --data data/packing --output runs/rebot
-loom-policy eval --checkpoint runs/rebot/last.pt --data data/packing
+  --data data/packing.parquet --output runs/rebot
+loom-policy eval --checkpoint runs/rebot/last.pt --data data/packing.parquet
 ```
 
 This measures open-loop fit on the training data. For other workflows, see

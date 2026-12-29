@@ -38,7 +38,7 @@ def test_incompatible_checkpoint_is_rejected_before_model_allocation(tmp_path):
         load_model(path, 'cpu')
 
 
-def test_gemma_transfer_and_reload(config, dataset, tmp_path):
+def test_gemma_transfer_and_reload(config, tmp_path, catalog, pairs):
     torch.manual_seed(123)
     source = LoomPolicy(config, load_gemma=False)
     source.vision.tower.encoder.layers[0].mlp.up_proj.input_min.fill_(-5.)
@@ -52,7 +52,7 @@ def test_gemma_transfer_and_reload(config, dataset, tmp_path):
     torch.testing.assert_close(model.trunk.state_dict(), source.trunk.state_dict())
 
     rng = np.random.default_rng(0)
-    samples = [Samples([dataset], config, num_refs=n).sample(rng) for n in (0, 2)]
+    samples = [Samples(catalog, config, pairs=pairs, num_refs=n).sample(rng) for n in (0, 2)]
     batch = collate(samples)
     batch['prefix_lengths'] = torch.tensor([1, 3])
     seen = []
@@ -107,7 +107,7 @@ def test_gemma_patch_order(small_gemma):
     torch.testing.assert_close(patches[:, 4], expected)
 
 
-def test_gemma_resume_offline(config, dataset, tmp_path, monkeypatch):
+def test_gemma_resume_offline(config, tmp_path, monkeypatch, catalog):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     config = replace(config, horizon=51, epochs=2, max_refs=0,
                      global_batch_size=10, gemma_weights=str(tmp_path / 'model.safetensors'))
@@ -115,7 +115,7 @@ def test_gemma_resume_offline(config, dataset, tmp_path, monkeypatch):
     plan.write_text(json.dumps(config.to_dict()))
     source = LoomPolicy(config, load_gemma=False)
     save_gemma(source, config.gemma_weights)
-    args = ['--data', str(dataset), '--output', str(tmp_path / 'run')]
+    args = ['--data', str(catalog.path), '--output', str(tmp_path / 'run')]
     train.main([*args, '--config', str(plan), '--stop-at-epoch', '1'])
     Path(config.gemma_weights).unlink()
     (tmp_path / 'tokenizer.json').unlink()
@@ -124,6 +124,6 @@ def test_gemma_resume_offline(config, dataset, tmp_path, monkeypatch):
     assert state['step'] == 2
     tokenizer = load_model(tmp_path / 'run/last.pt', 'cpu').tokenizer
     assert tokenizer.encode('pick the cup', add_special_tokens=False).ids == [3, 4, 5]
-    train.main(['--data', str(dataset), '--output', str(tmp_path / 'fresh'), '--config', str(plan),
+    train.main(['--data', str(catalog.path), '--output', str(tmp_path / 'fresh'), '--config', str(plan),
                 '--init-from', str(tmp_path / 'run/last.pt')])
     assert not torch.equal(state['model']['trunk.norm.weight'], source.trunk.norm.weight)

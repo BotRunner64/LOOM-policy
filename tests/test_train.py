@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 
+from loom_data.catalog import build_catalog
 from loom_policy import train
 from loom_policy.config import Config
 from loom_policy.eval import evaluate, load_model
@@ -76,8 +77,8 @@ def test_gbs128_partitions():
             assert sorted(i for rank_groups in groups for batch in rank_groups for i in batch) == list(range(128))
 
 
-def test_epoch_anchor_coverage_and_resume(dataset, config):
-    samples = Samples([dataset], config, images=False)
+def test_epoch_anchor_coverage_and_resume(config, catalog, pairs):
+    samples = Samples(catalog, config, pairs=pairs, images=False)
     n = int(samples.cumulative[-1])
     layout = train.BatchLayout(8, n)
     def sequence(world, cap, start, stop):
@@ -120,7 +121,7 @@ def test_checkpoint_retention(tmp_path):
     assert saved() == {'pre_decay.pt': 5, 'last.pt': 8}
 
 
-def test_wsd_changed_world_resume(dataset, tmp_path, config):
+def test_wsd_changed_world_resume(dataset, tmp_path, config, catalog, pairs):
     # Ten eligible anchors, hence global update sizes 3, 3, 3, 1 per epoch.
     config.global_batch_size = 3
     config.horizon, config.epochs = 51, 3
@@ -130,11 +131,14 @@ def test_wsd_changed_world_resume(dataset, tmp_path, config):
     config.vision_lr, config.backbone_lr = 1e-5, 3e-5
     val = tmp_path / 'validation' / 'rebot' / dataset.name
     shutil.copytree(dataset, val)
+    val = build_catalog(tmp_path / 'validation.parquet', [dict(path=val, source='rebot')]).path
     config_path = tmp_path / 'wsd.json'
     config_path.write_text(json.dumps(config.to_dict()))
-    common = ['--data', str(dataset), '--val-data', str(val), '--config', str(config_path)]
+    common = ['--data', str(catalog.path), '--pairs', str(pairs), '--val-data', str(val), '--config', str(config_path)]
     python = [sys.executable]
-    env = {**os.environ, 'CUDA_VISIBLE_DEVICES': '', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'}
+    # torchrun subprocesses need the same reader checkout as the parent test.
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path),
+           'CUDA_VISIBLE_DEVICES': '', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'}
     def job(run_dir, ranks, *extra):
         launch = python if ranks == 1 else [*python, '-m', 'torch.distributed.run', '--standalone',
                                             '--nproc-per-node', str(ranks)]
@@ -178,11 +182,11 @@ def test_wsd_changed_world_resume(dataset, tmp_path, config):
         torch.testing.assert_close(extended['model'][name], weight, atol=2e-5, rtol=1e-4)
 
 
-def test_rebot_single_absolute_state(dataset, tmp_path, config):
+def test_rebot_single_absolute_state(tmp_path, config, catalog):
     preset = Path(__file__).resolve().parents[1] / 'configs/rebot_observation.json'
     config = Config.load(preset, ['dim=32', f'gemma_weights={json.dumps(config.gemma_weights)}',
                                  'num_latents=4', 'stats_samples=8'])
-    samples = Samples([dataset], config)
+    samples = Samples(catalog, config)
     sample = samples.sample(np.random.default_rng(0))
     segment, = sample['segments']
     assert segment['kind'] == CURRENT and segment['state'].shape == (1, 26)
@@ -198,7 +202,7 @@ def test_rebot_single_absolute_state(dataset, tmp_path, config):
         raise AssertionError('absolute state does not match a recorded frame')
     np.testing.assert_allclose(sample['target'], relative(states[t], states[t+1:t+51]))
 
-    model = LoomPolicy(config, statistics([dataset], config))
+    model = LoomPolicy(config, statistics(config, samples))
     assert model.input_scale.shape == (26,) and model.action_scale.shape == (20,)
     loss, actions = model(collate([sample]))
     loss.backward()
@@ -216,14 +220,14 @@ def test_rebot_single_absolute_state(dataset, tmp_path, config):
     np.testing.assert_array_equal(chunk[:3], prefix)
 
 
-def test_train_resume_evaluate_and_act(dataset, tmp_path, config, monkeypatch):
+def test_train_resume_evaluate_and_act(dataset, tmp_path, config, monkeypatch, catalog, pairs):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)  # a tiny model; CPU keeps it compiler-free
     config.epochs = 1
     config.log_every = config.save_every = 2
     config.global_batch_size = 8
     path = tmp_path / 'plan.json'
     path.write_text(json.dumps(config.to_dict()))
-    args = ['--data', str(dataset), '--output', str(tmp_path), '--config', str(path)]
+    args = ['--data', str(catalog.path), '--pairs', str(pairs), '--output', str(tmp_path), '--config', str(path)]
     replace = os.replace
 
     def interrupt_after_checkpoint(src, dest):
@@ -243,7 +247,7 @@ def test_train_resume_evaluate_and_act(dataset, tmp_path, config, monkeypatch):
 
     model = load_model(tmp_path / 'last.pt', torch.device('cpu'))
     assert 0 < model.action_scale.min() < 1  # statistics travel with the checkpoint
-    metrics = evaluate(model, Samples([dataset], model.config, num_refs=1), 1, 2, torch.device('cpu'))
+    metrics = evaluate(model, Samples(catalog, model.config, pairs=pairs, num_refs=1), 1, 2, torch.device('cpu'))
     assert set(metrics) == {'loss', 'translation_m', 'rotation_deg', 'gripper'}
 
     policy = Policy(tmp_path / 'last.pt', 'cpu')
@@ -252,7 +256,7 @@ def test_train_resume_evaluate_and_act(dataset, tmp_path, config, monkeypatch):
     images = source.images(1, [20, 23], (64, 64), patch=1)
     cameras = ['top', 'left_wrist', 'right_wrist']
     live = policy.segment(0, states[[20, 23]], images, cameras, '把杯子放下', previous=states[17])
-    offline = Samples([dataset], model.config).segment(0, 0, 1, 23, 2)
+    offline = Samples(catalog, model.config, pairs=pairs).segment(0, 0, 1, 23, 2)
     torch.testing.assert_close(live['texts'], offline['texts'])
     assert [[v.shape for v in frame] for frame in live['images']] == [
         [v.shape for v in frame] for frame in offline['images']]
@@ -291,7 +295,7 @@ def test_train_resume_evaluate_and_act(dataset, tmp_path, config, monkeypatch):
     assert policy.act(states[[20, 23]], images, cameras, 'pick the cup').shape == (8, 26)
 
 
-def test_robot_training(dataset, config, tmp_path, monkeypatch):
+def test_robot_training(dataset, config, tmp_path, monkeypatch, catalog):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     preset = Path(__file__).parents[1] / 'configs/robot_pretrain_gbs4096.json'
     plan = Config.load(preset)
@@ -302,13 +306,14 @@ def test_robot_training(dataset, config, tmp_path, monkeypatch):
                      vision_lr=plan.vision_lr, backbone_lr=plan.backbone_lr)
     val = tmp_path / 'validation' / 'rebot' / dataset.name
     shutil.copytree(dataset, val)
+    val = build_catalog(tmp_path / 'validation.parquet', [dict(path=val, source='rebot')]).path
     root = tmp_path / 'output'
     root.mkdir()
     cfg = tmp_path / 'cfg.json'
     cfg.write_text(json.dumps(config.to_dict()))
-    args = ['--data', str(dataset), '--val-data', str(val), '--config', str(cfg), '--output', str(root)]
+    args = ['--data', str(catalog.path), '--val-data', str(val), '--config', str(cfg), '--output', str(root)]
     with pytest.raises(SystemExit):
-        train.main([*args, '--val-data', str(dataset)])
+        train.main([*args, '--val-data', str(catalog.path)])
     (root / 'STOP').touch()
     train.main(args)
     assert not (root / 'STOP').exists()
@@ -329,8 +334,8 @@ def test_robot_training(dataset, config, tmp_path, monkeypatch):
     assert (root / 'pre_decay.pt').exists() and (root / 'previous.pt').exists()
 
 
-def test_resolution_buckets_keep_draws_and_prefixes(dataset, config):
-    samples = Samples([dataset], config, num_refs=0)
+def test_resolution_buckets_keep_draws_and_prefixes(config, catalog):
+    samples = Samples(catalog, config, num_refs=0)
     n = int(samples.cumulative[-1])
     layout = train.BatchLayout(23, n)
     keys = samples.resolution_keys()
@@ -353,9 +358,9 @@ def test_resolution_buckets_keep_draws_and_prefixes(dataset, config):
                 assert lengths.tolist() == [prefix[pos % 23] for pos, _ in group]
 
 
-def test_bucketed_update_preserves_masked_loss_and_gradients(dataset, config):
+def test_bucketed_update_preserves_masked_loss_and_gradients(config, catalog):
     config.max_refs = 0
-    samples = Samples([dataset], config)
+    samples = Samples(catalog, config)
     layout = train.BatchLayout(13, int(samples.cumulative[-1]))
     model = LoomPolicy(config).train()
     position = layout.cursor(1)

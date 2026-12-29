@@ -8,15 +8,18 @@ import pytest
 import torch
 
 from conftest import identify
-from loom_policy.data import (CURRENT, REFERENCE, Samples, Source, collate, find_datasets, first_keyframes,
+from loom_data.catalog import Catalog, build_catalog
+from loom_policy.data import (CURRENT, REFERENCE, Samples, Source, collate, first_keyframes,
                               rgb_size, statistics)
 from loom_policy.geometry import relative
 
 
-def test_find_datasets(dataset):
-    assert find_datasets([dataset]) == find_datasets([dataset.parent]) == find_datasets([dataset.parents[1]]) == [dataset]
-    with pytest.raises(ValueError):
-        find_datasets([dataset / 'meta'])
+def test_catalog_rejects_directory_and_json(dataset, tmp_path):
+    inventory = tmp_path / 'layouts.json'
+    inventory.write_text(json.dumps([{'path': str(dataset)}]))
+    for path in (dataset, inventory):
+        with pytest.raises(ValueError, match='catalog.parquet'):
+            Catalog(path)
 
 
 def test_video_frames_match_rows(dataset):
@@ -37,8 +40,8 @@ def test_adaptive_grid(native, expected):
     assert rgb_size(*native, (192, 256), 16) == expected
 
 
-def test_segment_facts(dataset, config):
-    samples = Samples([dataset], config)
+def test_segment_facts(config, catalog, pairs):
+    samples = Samples(catalog, config, pairs=pairs)
     source = samples.sources[0]
     states = source.frames(0)
     segment = samples.segment(REFERENCE, 0, 0, 30, 5)
@@ -59,8 +62,8 @@ def test_segment_facts(dataset, config):
     np.testing.assert_allclose(early['state'][0], relative(states[0], states[1]))
 
 
-def test_same_frame_text_uses_one_sequence(dataset, config):
-    samples = Samples([dataset], config, images=False)
+def test_same_frame_text_uses_one_sequence(config, catalog, pairs):
+    samples = Samples(catalog, config, pairs=pairs, images=False)
     segment = samples.segment(CURRENT, 0, 0, 21, 1)
     batch = collate([{'segments': [segment]}])
     prompt = 'Task: pick the cup\nSubtask: 把杯子放下'
@@ -71,11 +74,11 @@ def test_same_frame_text_uses_one_sequence(dataset, config):
     assert 'txt_type' not in batch
 
 
-def test_sparse_text(dataset, config):
+def test_sparse_text(dataset, config, catalog, pairs):
     source = Source(dataset)
     assert source.texts(0, np.array([19, 25])) == [(-6, 'task', 'pick the cup')]
     assert source.texts(0, np.array([20, 24])) == [(-4, 'task', 'pick the cup'), (-4, 'subtask', '把杯子放下')]
-    segment = Samples([dataset], config, images=False).segment(CURRENT, 0, 4, 10, 2)
+    segment = Samples(catalog, config, pairs=pairs, images=False).segment(CURRENT, 0, 4, 10, 2)
     assert segment['texts'] == []
     assert collate([{'segments': [segment]}])['text'].numel() == 0
 
@@ -89,8 +92,8 @@ def test_stale_text_is_rejected(dataset, tmp_path):
         Source(root)
 
 
-def test_sample_and_collate(dataset, config):
-    samples = Samples([dataset], config, num_refs=2)
+def test_sample_and_collate(config, catalog, pairs):
+    samples = Samples(catalog, config, pairs=pairs, num_refs=2)
     rng = np.random.default_rng(0)
     batch = collate([samples.sample(rng) for _ in range(3)])
     assert batch['target'].shape == (3, 8, 20)
@@ -104,26 +107,25 @@ def test_sample_and_collate(dataset, config):
         assert all(identify(image)[1] == camera for image, camera in zip(group['pixels'], group['cam'].tolist()))
 
 
-def test_long_instruction_is_an_error(dataset, config):
+def test_long_instruction_is_an_error(config, catalog, pairs):
     config.max_text_tokens = 4
     with pytest.raises(ValueError, match='Instruction'):
-        Samples([dataset], config).segment(CURRENT, 0, 0, 10, 2)
+        Samples(catalog, config, pairs=pairs).segment(CURRENT, 0, 0, 10, 2)
 
 
-def test_references_and_statistics(dataset, config):
-    samples = Samples([dataset], config)
+def test_references_and_statistics(config, catalog, pairs):
+    samples = Samples(catalog, config, pairs=pairs)
     assert sorted(e for _, e, _ in samples.episodes) == [0, 1, 2, 3, 4]
-    # Every episode of the dataset can be a reference, except the episode of the current segment.
-    assert samples.references == [[(e, n) for _, e, n in samples.episodes]]
+    assert samples.pairs.get(0, 2).tolist() == [[0, e] for e in (0, 1, 3, 4)]
     samples.num_refs = len(samples.episodes) - 1
     assert len(samples.sample(np.random.default_rng(0))['segments']) == len(samples.episodes)
     samples.num_refs = len(samples.episodes)
     with pytest.raises(ValueError, match='references asked'):
         samples.sample(np.random.default_rng(0))
-    stats = statistics([dataset], config)
+    samples = Samples(catalog, config, pairs=pairs, images=False)
+    stats = statistics(config, samples)
     assert all(len(stats[key]) == 20 for key in ('input_center', 'input_scale', 'action_center', 'action_scale'))
     rng = np.random.default_rng(config.seed)
-    samples = Samples([dataset], config, images=False)
     targets = np.concatenate([samples.sample(rng)['target'].numpy() for _ in range(config.stats_samples)])
     q01, q99 = np.quantile(targets[:, 0], [0.01, 0.99])
     np.testing.assert_allclose((stats['action_center'][0], stats['action_scale'][0]),
@@ -142,7 +144,7 @@ def test_rebot_quantile_statistics(config, tmp_path):
             lo[rotation], hi[rotation] = -1, 1
         source[key] = {'q01': lo.tolist(), 'q99': hi.tolist()}
     (tmp_path / 'norm_stats.json').write_text(json.dumps({'norm_stats': source}))
-    stats = statistics([], config)
+    stats = statistics(config)
     for group, dim in [('input', 26), ('action', 20)]:
         center, scale = (np.asarray(stats[f'{group}_{suffix}']) for suffix in ('center', 'scale'))
         assert center.shape == scale.shape == (dim,)
@@ -150,8 +152,8 @@ def test_rebot_quantile_statistics(config, tmp_path):
         assert center[3] == 0 and scale[3] == 1
 
 
-def test_threaded_batch_matches_single_samples(dataset, config):
-    samples = Samples([dataset], config)
+def test_threaded_batch_matches_single_samples(config, catalog, pairs):
+    samples = Samples(catalog, config, pairs=pairs)
     indices = [(position, position % int(samples.cumulative[-1])) for position in range(7)]
     for together, alone in zip(samples.__getitems__(indices), [samples[i] for i in indices], strict=True):
         torch.testing.assert_close(together['target'], alone['target'])
@@ -160,8 +162,8 @@ def test_threaded_batch_matches_single_samples(dataset, config):
             assert all(torch.equal(x, y) for fa, fb in zip(a['images'], b['images']) for x, y in zip(fa, fb))
 
 
-def test_packed_videos_match_the_mp4s(dataset, packed, config):
-    mp4, fast = Samples([dataset], config), Samples([dataset], config, packed=packed)
+def test_packed_videos_match_the_mp4s(packed, config, catalog, pairs):
+    mp4, fast = Samples(catalog, config, pairs=pairs), Samples(catalog, config, pairs=pairs, packed=packed)
     assert fast.sources[0].packed is not None
     for episode, row in enumerate(mp4.sources[0].episodes):
         frames = list(range(row['length']))
@@ -174,16 +176,16 @@ def test_packed_videos_match_the_mp4s(dataset, packed, config):
                    zip(a['images'], b['images']) for p, q in zip(fa, fb))
 
 
-def test_packed_videos_must_match_the_export(dataset, packed, config, tmp_path):
+def test_packed_videos_must_match_the_export(dataset, packed, config, tmp_path, catalog, pairs):
     with pytest.raises(ValueError, match='no packed videos'):
-        Samples([dataset], config, packed=tmp_path)
+        Samples(catalog, config, pairs=pairs, packed=tmp_path)
     copy = tmp_path / dataset.parent.name / dataset.name
     shutil.copytree(packed / dataset.parent.name / dataset.name, copy)
     table = pq.read_table(copy / 'episodes.parquet').to_pylist()
     table[1]['length'] += 1
     pq.write_table(pa.Table.from_pylist(table), copy / 'episodes.parquet')
     with pytest.raises(ValueError, match='different version'):
-        Samples([dataset], config, packed=tmp_path)
+        Samples(catalog, config, pairs=pairs, packed=tmp_path)
 
 
 def test_each_camera_decodes_from_its_own_keyframe():
@@ -196,20 +198,19 @@ def test_each_camera_decodes_from_its_own_keyframe():
         first_keyframes(keyframe, 11, 11)
 
 
-def test_sharded_export_and_inventory(dataset, tmp_path):
-    import json
+def test_sharded_catalog(dataset, tmp_path):
     root = tmp_path / 'export'
     layout = root / 'source' / 'piece' / dataset.name
     shutil.copytree(dataset, layout)
-    inventory = tmp_path / 'layouts.json'
-    inventory.write_text(json.dumps([{'path': str(layout)}]))
-    assert find_datasets([root]) == find_datasets([inventory]) == [layout]
+    index = build_catalog(tmp_path / 'catalog.parquet', [dict(source='source', path=layout)])
+    assert index.trajectories[0].path == layout
+    assert index.trajectories[0].storage_id == f'source/piece/{dataset.name}'
 
 
-def test_node_cache(dataset, config, tmp_path):
-    expected = Samples([dataset], config, num_refs=0)
+def test_node_cache(config, tmp_path, catalog):
+    expected = Samples(catalog, config, num_refs=0)
     for _ in range(2):
-        cached = Samples([dataset], config, num_refs=0, node_cache=tmp_path / 'node')
+        cached = Samples(catalog, config, num_refs=0, node_cache=tmp_path / 'node')
         assert not cached.sources[0].states.flags.writeable
         for i in (0, 5, 49):
             a, b = expected[(i, i)], cached[(i, i)]

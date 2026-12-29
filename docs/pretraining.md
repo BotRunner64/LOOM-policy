@@ -16,7 +16,7 @@ and reveals 0–4 leading targets during training.
 
 ## Match videos to the export
 
-`--data` always points to a [LOOM-data export](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/export-contract.md).
+Pass the [catalog](training.md) of the trajectory export to `--data`.
 By default the loader reads MP4s from that export. On a network filesystem,
 use `--packed` to read indexed H.264 shards instead of opening MP4s for
 random frames. Packing changes where frames come from, not which frames
@@ -24,10 +24,10 @@ the model sees.
 
 | Argument | Example for one layout | Supplies |
 | --- | --- | --- |
-| `--data data/export` | `data/export/<source>/<layout>/meta/info.json` | States, task text, episode metadata and, by default, video |
+| `--data data/catalog.parquet` | `data/export/<source>/<layout>/meta/info.json` | States, task text, episode metadata and, by default, video |
 | `--packed data/packed` | `data/packed/<source>/<layout>/info.json` | Video index and shards only |
 
-If you do not already have a [packed copy](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/packed-contract.md),
+If you do not already have a [packed copy](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/packed.md),
 run this once in the **LOOM-data** environment, substituting your own paths:
 
 ```bash
@@ -47,7 +47,7 @@ in the repository root. Set the first three paths for your machine. Omit
 `--packed "$packed"` to use the original videos.
 
 ```bash
-data=data/export
+data=data/catalog.parquet
 packed=data/packed
 output=runs/loom-v2-pretrain-2b
 
@@ -88,11 +88,10 @@ follow the same warmup, stable phase and decay fractions as the original
 preset. These are starting values for a throughput and stability check.
 
 Use a separate output directory for every independent experiment. Set
-`GEMMA` to a local snapshot, `DATA` to the ordered export inventory,
-`VAL_DATA` to a separate ReBot export and `OUTPUT` to shared storage.
-Each row in the JSON inventory contains an absolute `path` to a layout and
-its `frames` count. The export can have a piece directory between the source
-and layout. Use the same immutable inventory, annotations and videos on resume.
+`GEMMA` to a local snapshot, `DATA` to the training catalog,
+`VAL_DATA` to the held-out ReBot catalog and `OUTPUT` to shared storage.
+The launcher reads the trajectory frame count from the catalog footer.
+Keep both catalogs, annotations and videos fixed on resume.
 
 Run [the launcher](../scripts/train_robot.sh) once per node. It defaults to
 eight GPUs and uses the platform's PET variables across nodes. On each host
@@ -103,8 +102,8 @@ or set `CACHE_ROOT` to a sufficiently large local scratch disk. Each launch
 rebuilds its cache. This mode loads MP4s directly.
 
 ```bash
-export GEMMA=/models/gemma-4-E2B DATA=/data/robot/layouts.json
-export VAL_DATA=/data/rebot-validation OUTPUT=/runs/robot-4096
+export GEMMA=/models/gemma-4-E2B DATA=/data/robot/catalog.parquet
+export VAL_DATA=/data/rebot-validation/catalog.parquet OUTPUT=/runs/robot-4096
 bash scripts/train_robot.sh --stop-at-step 10
 bash scripts/train_robot.sh
 ```

@@ -1,14 +1,13 @@
 """Read export-contract datasets (LOOM v1, synchronous 30 fps) and build training samples.
 
 A sample is one current segment (observed frames ending at t), 0..max_refs reference
-segments (windows of other episodes of the same dataset) and the action target
+segments (windows of other trajectories) and the action target
 (frames t+1 .. t+horizon relative to t). A segment holds images, state features and
 instruction text; every token carries its frame offset from the segment anchor,
 which is the last frame of the segment.
 """
 from bisect import bisect_right
 from collections import defaultdict
-from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
@@ -18,7 +17,6 @@ from pathlib import Path
 
 import av
 import numpy as np
-import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
@@ -32,21 +30,37 @@ CURRENT, REFERENCE = 0, 1
 LOADER_THREADS = 16    # threads of each DataLoader worker reading the samples of one batch
 
 
-def find_datasets(paths):
-    """Read a layouts.json inventory or discover export / source / [piece /] layout."""
-    roots = {}
-    for path in map(Path, paths):
-        if path.is_file() and path.suffix == '.json':
-            found = [Path(entry['path']) for entry in json.loads(path.read_text())]
-            if len(set(found)) != len(found):
-                raise ValueError(f'{path}: duplicate dataset in inventory')
-        else:
-            found = [p.parents[1] for depth in range(4)
-                     for p in sorted(path.glob('*/' * depth + 'meta/info.json'))]
-        if not found:
-            raise ValueError(f'{path}: no dataset (meta/info.json) found')
-        roots.update(dict.fromkeys(found))
-    return list(roots)
+class PairIndex:
+    """Compile catalog pairs into contiguous candidate lists once, before worker fork."""
+
+    def __init__(self, catalog, sources, path):
+        from loom_data.pairing import read_pairs
+        pairs = read_pairs(path, catalog)
+        kinds = pairs['type'].unique().to_pylist()
+        if len(kinds) != 1 or kinds[0] not in ('demo', 'calibration'):
+            raise ValueError('Supply a table of trajectory demos or a table of calibrations')
+        self.kind = kinds[0]
+        ids = np.concatenate([s.catalog_ids for s in sources])
+        self.starts = np.cumsum([0] + [len(s.episodes) for s in sources])
+        order = ids.argsort()
+        sorted_ids = ids[order]
+
+        def locate(column):
+            keys = pairs[column].to_numpy()
+            positions = np.searchsorted(sorted_ids, keys)
+            if np.any(positions == len(ids)) or np.any(sorted_ids[positions] != keys):
+                raise ValueError('Policy references require trajectories with measured state')
+            return order[positions]
+
+        targets = locate('target')
+        refs = locate('reference')[targets.argsort(kind='stable')]
+        self.offsets = np.cumsum(np.bincount(targets, minlength=len(ids)), dtype=np.int64)
+        numbers = np.searchsorted(self.starts, refs, side='right') - 1
+        self.candidates = np.column_stack((numbers, refs - self.starts[numbers]))
+
+    def get(self, number, episode):
+        i = self.starts[number] + episode
+        return self.candidates[self.offsets[i - 1] if i else 0:self.offsets[i]]
 
 
 def rgb_size(height, width, size, patch):
@@ -169,54 +183,24 @@ def packed_directory(packed, root):
     return directory
 
 
-def read_annotations(root, episodes):
-    """Read text-v1 once. Keep a goal and sorted, disjoint steps per episode."""
-    table = pq.ParquetFile(root / 'annotations.parquet').read()
-    digest = sha256()
-    lengths = {}
-    for row in episodes:
-        eid, length = row['episode_id'], row['length']
-        digest.update(f'{eid} {length}\n'.encode())
-        lengths[eid] = length
-    metadata = table.schema.metadata or {}
-    if (metadata.get(b'loom.schema') != b'text-v1' or metadata.get(b'loom.ticks_per_second') != str(FPS).encode()
-            or metadata.get(b'loom.timeline') != digest.hexdigest().encode() or len(lengths) != len(episodes)):
-        raise ValueError(f'{root}: annotation schema, frame clock or episode inventory mismatch')
-    goals, steps = {}, defaultdict(list)
-    for eid, kind, start, end, text in zip(*(table[name].to_pylist() for name in
-                                             ('episode_id', 'type', 'start', 'end', 'text'))):
-        length = lengths.get(eid, 0)
-        if not (text and text.strip() and 0 <= start < end <= length):
-            raise ValueError(f'{root}: invalid annotation for {eid}')
-        if kind == 'task' and eid not in goals and (start, end) == (0, length):
-            goals[eid] = text
-        elif kind == 'subtask' and (not steps[eid] or steps[eid][-1][1] <= start):
-            steps[eid].append((start, end, text))
-        else:
-            raise ValueError(f'{root}: invalid or overlapping {kind} for {eid}')
-    return [(goals.get(eid), steps.get(eid, ())) for eid in lengths]
-
-
 class Source:
-    """One dataset root. `packed` is its packed video directory, read instead of the MP4s."""
+    """A LOOM-data layout with states and text prepared for random access."""
 
     def __init__(self, root, packed=None):
-        self.root = Path(root)
-        self.info = json.loads((self.root / 'meta/info.json').read_text(encoding='utf-8'))
-        features = self.info['features']
-        if (self.info.get('codebase_version') != 'loom-v1' or self.info.get('fps') != FPS
-                or features.get(STATE_KEY, {}).get('shape') != [STATE_DIM]):
-            raise ValueError(f'{root}: not a contract dataset (LOOM v1, {FPS} fps, {STATE_DIM}-d state)')
-        self.cameras = [i for i, name in enumerate(CAMERAS) if f'observation.images.{name}' in features]
-        if not self.cameras:
-            raise ValueError(f'{root}: no contract cameras')
-        files = sorted((self.root / 'meta/episodes').rglob('*.parquet'))
-        names = pq.read_schema(files[0]).names
-        columns = [name for name in names if name in ('episode_index', 'episode_id', 'length')
-                   or name.startswith(('data/', 'videos/'))]
-        table = pa.concat_tables(pq.read_table(file, columns=columns) for file in files)
-        self.episodes = sorted(table.to_pylist(), key=lambda row: row['episode_index'])
-        self.annotations = read_annotations(self.root, self.episodes)
+        from loom_data.contract import Dataset
+
+        dataset = Dataset(Path(root))
+        self.root, self.info, self.episodes = dataset.root, dataset.info, dataset.episodes
+        self.cameras = [i for i, name in enumerate(CAMERAS) if name in dataset.cameras]
+        goals, steps = {}, defaultdict(list)
+        for batch in dataset.annotations.table.to_batches(max_chunksize=32768):
+            for eid, kind, start, end, text in zip(*(c.to_pylist() for c in batch.columns)):
+                if kind == 'task':
+                    goals[eid] = text
+                else:
+                    steps[eid].append((start, end, text))
+        self.annotations = [(goals.get(row['episode_id']), steps.get(row['episode_id'], ()))
+                            for row in self.episodes]
         self._load_states()
         self.packed = PackedVideos(packed, self) if packed is not None else None
 
@@ -250,10 +234,6 @@ class Source:
                     filled += len(rows)
         if filled != self.offsets[-1] or np.isnan(self.states[:, 0]).any():
             raise ValueError(f'{self.root}: frame rows differ from episode metadata')
-
-    def episode_id(self, episode):
-        row = self.episodes[episode]
-        return f"{self.root.parent.name}/{self.root.name}/{row.get('episode_id', row['episode_index'])}"
 
     def frames(self, episode):
         """View of one episode. Geometry converts just the selected rows to float64."""
@@ -384,8 +364,13 @@ class Samples(torch.utils.data.Dataset):
     (<packed>/<source>/<layout> for each root) whose videos are read instead of the MP4s.
     """
 
-    def __init__(self, roots, config, seed=0, num_refs=None, images=True, packed=None, tokenizer=None,
-                 node_cache=None):
+    def __init__(self, catalog, config, seed=0, num_refs=None, images=True, packed=None, tokenizer=None,
+                 node_cache=None, pairs=None):
+        roots = [storage.path for storage in catalog.trajectories]
+        if not roots:
+            raise ValueError('Catalog contains no trajectories')
+        if not pairs and (config.max_refs if num_refs is None else num_refs):
+            raise ValueError('Reference sampling requires --pairs')
         self.config, self.seed, self.num_refs, self.with_images = config, seed, num_refs, images
         self.tokenizer = tokenizer if tokenizer is not None else load_tokenizer(config.gemma_weights)
         self._pool = self._pool_pid = None
@@ -396,9 +381,10 @@ class Samples(torch.utils.data.Dataset):
             self.sources = node_sources(roots, node_cache)
         else:
             self.sources = [Source(root, packed_directory(packed, root) if packed and images else None) for root in roots]
-        # Reference segments are windows of the other episodes of the same dataset.
-        self.references = [[(episode, row['length']) for episode, row in enumerate(source.episodes)]
-                           for source in self.sources]
+        self.namespace = catalog.namespace
+        for source, storage in zip(self.sources, catalog.trajectories, strict=True):
+            source.catalog_ids = storage.align_episodes(source.episodes)
+        self.pairs = PairIndex(catalog, self.sources, pairs) if pairs else None
         self.episodes = [(number, episode, row['length']) for number, source in enumerate(self.sources)
                          for episode, row in enumerate(source.episodes) if row['length'] > config.horizon]
         if not self.episodes:
@@ -440,18 +426,19 @@ class Samples(torch.utils.data.Dataset):
         t = int(rng.integers(length - config.horizon)) if anchor is None else anchor - start
         states = self.sources[number].frames(episode)
         segments = [self.segment(CURRENT, number, episode, t, config.current_frames)]
-        # Draw one spare, so that dropping the current episode still leaves `count` (no scan of the pool).
-        pool = self.references[number]
-        available = len(pool) - 1  # the pool holds the current episode too
         count = int(rng.integers(config.max_refs + 1)) if self.num_refs is None else self.num_refs
-        if self.num_refs is not None and count > available:
-            raise ValueError(f'{self.sources[number].root}: {count} references asked, {available} episodes to draw from')
-        drawn = rng.choice(len(pool), size=min(count + 1, len(pool)), replace=False) if count else ()
-        for reference, reference_length in [pool[i] for i in drawn if pool[i][0] != episode][:count]:
-            # The window ends at the episode end when the episode fits, anywhere after a full window otherwise.
-            first = min((config.ref_frames - 1) * config.obs_stride, reference_length - 1)
-            end = int(rng.integers(first, reference_length))
-            segments.append(self.segment(REFERENCE, number, reference, end, config.ref_frames))
+        if count:
+            pool = self.pairs.get(number, episode)
+            if self.num_refs is not None and count > len(pool):
+                raise ValueError(f'{self.sources[number].root}: {count} references asked, '
+                                 f'{len(pool)} episodes to draw from')
+            for i in rng.choice(len(pool), size=min(count, len(pool)), replace=False):
+                ref_number, reference = pool[i]
+                reference_length = self.sources[ref_number].episodes[reference]['length']
+                # The window ends at the episode end when the episode fits, anywhere after a full window otherwise.
+                first = min((config.ref_frames - 1) * config.obs_stride, reference_length - 1)
+                end = int(rng.integers(first, reference_length))
+                segments.append(self.segment(REFERENCE, ref_number, reference, end, config.ref_frames))
         # Chunk-wise relative action: the measured states t+1..t+horizon against frame t.
         target = relative(states[t], states[t + 1:t + 1 + config.horizon])
         return {'segments': segments, 'target': torch.as_tensor(target)}
@@ -474,13 +461,11 @@ class Samples(torch.utils.data.Dataset):
         return {**self.__dict__, '_pool': None, '_pool_pid': None}
 
 
-def sampled_quantiles(roots, config, samples=None):
-    """Estimate raw per-feature bounds from training observations and future actions."""
-    if samples is None:
-        samples = Samples(roots, config, seed=config.seed, images=False)
-    else:  # reuse loaded training samples, without decoding video
-        samples = copy.copy(samples)
-        samples.with_images = False
+def sampled_quantiles(samples):
+    """Reuse the training sampler and its pairs without decoding video."""
+    samples = copy.copy(samples)
+    samples.with_images = False
+    config = samples.config
     rng = np.random.default_rng(config.seed)
     inputs, targets = [], []
     for _ in range(config.stats_samples):
@@ -494,14 +479,12 @@ def sampled_quantiles(roots, config, samples=None):
     return result
 
 
-def statistics(roots, config, samples=None):
-    """P1/P99 affine parameters. Rotation coordinates retain their native scale.
-
-    `samples` may pass already loaded training samples of `roots` (seed config.seed)."""
+def statistics(config, samples=None):
+    """P1/P99 affine parameters. Rotation coordinates retain their native scale."""
     if config.rebot_quantile_stats:
         bounds = json.loads(Path(config.rebot_quantile_stats).read_text())['norm_stats']
     else:
-        bounds = sampled_quantiles(roots, config, samples)
+        bounds = sampled_quantiles(samples)
     result = {}
     input_dim = STATE_DIM if config.absolute_state else FEATURE_DIM
     for key, group, dim in [('state', 'input', input_dim), ('actions', 'action', FEATURE_DIM)]:

@@ -1,6 +1,5 @@
 """A small synthetic export-contract dataset with landscape, portrait and square cameras."""
 import json
-from hashlib import sha256
 
 import av
 import numpy as np
@@ -8,6 +7,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
+
+from loom_data import annotations
+from loom_data.catalog import build_catalog
+from loom_data.contract import STATE_COMPONENTS
+from loom_data.pairing import write_pairs
 
 import tiny_gemma
 from loom_policy import gemma
@@ -86,23 +90,34 @@ def dataset(tmp_path_factory):
             writer.write_table(table)
     (root / 'meta/episodes/chunk-000').mkdir(parents=True)
     pq.write_table(pa.Table.from_pylist(episodes), root / 'meta/episodes/chunk-000/file-000.parquet')
-    timeline = ''.join(f'ep_{i} {n}\n' for i, n in enumerate(lengths))
     labels = [dict(episode_id='ep_0', type='subtask', start=20, end=25, text='把杯子放下')]
     labels.extend(dict(episode_id=f'ep_{i}', type='task', start=0, end=n,
                        text='把杯子放下' if i % 2 else 'pick the cup')
                   for i, n in enumerate(lengths) if i != 4)
-    text = pa.Table.from_pylist(labels).replace_schema_metadata({
-        'loom.schema': 'text-v1', 'loom.ticks_per_second': '30',
-        'loom.timeline': sha256(timeline.encode()).hexdigest()})
-    pq.write_table(text, root / 'annotations.parquet')
-    features = {'observation.state': {'dtype': 'float32', 'shape': [26]},
+    annotations.write(root / 'annotations.parquet', episodes, labels)
+    features = {'observation.state': {'dtype': 'float32', 'shape': [26], 'names': STATE_COMPONENTS},
                 **{f'observation.images.{camera}': {'dtype': 'video', 'shape': [*size, 3]}
                    for camera, size in zip(CAMERAS, CAMERA_SIZES)}}
     (root / 'meta/info.json').write_text(json.dumps({
         'codebase_version': 'loom-v1', 'fps': 30, 'features': features,
+        'total_episodes': len(episodes), 'total_frames': index,
         'data_path': 'data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet',
         'video_path': 'videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4'}))
     return root
+
+
+@pytest.fixture(scope='session')
+def catalog(dataset, tmp_path_factory):
+    path = tmp_path_factory.mktemp('catalog') / 'catalog.parquet'
+    return build_catalog(path, [dict(path=dataset, source='source')])
+
+
+@pytest.fixture(scope='session')
+def pairs(catalog):
+    path = catalog.path.with_name('pairs.parquet')
+    write_pairs(path, catalog, [dict(target=int(i), type='demo', reference=int(j))
+                                for i in catalog.ids for j in catalog.ids if i != j])
+    return path
 
 
 @pytest.fixture(scope='session')
