@@ -180,7 +180,7 @@ def initialize_from_pretrained(model, checkpoint):
 def main(argv=None, *, prog=None):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('--data', required=True, type=Path, help='training catalog.parquet')
-    parser.add_argument('--pairs', help='external trajectory demo or calibration pairs for catalog input')
+    parser.add_argument('--pairs', help='pairs between distinct trajectories, one relation per file')
     parser.add_argument('--node-cache', type=Path, help='fresh job-private directory shared by ranks on this node')
     parser.add_argument('--val-data', type=Path, help='held-out catalog.parquet for validation')
     parser.add_argument('--stop-at-step', type=int, help='absolute optimizer step at which to save and exit')

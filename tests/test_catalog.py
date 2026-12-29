@@ -2,6 +2,8 @@
 import json
 import shutil
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 
@@ -39,7 +41,7 @@ def test_cross_layout_pairs(dataset, config, tmp_path):
     catalog = build_catalog(tmp_path / 'catalog.parquet',
                             [dict(path=dataset, source='robot'), dict(path=other, source='umi')])
     path = tmp_path / 'pairs.parquet'
-    pairing.write_pairs(path, catalog, [dict(target=0, type='demo', reference=7)])
+    pairing.write_pairs(path, catalog, [dict(target=0, type='custom_relation', reference=7)])
     samples = Samples(catalog, config, num_refs=1, pairs=path)
     assert samples.pairs.get(0, 0).tolist() == [[1, 2]]
     assert not len(samples.pairs.get(0, 1))
@@ -53,11 +55,30 @@ def test_cross_layout_pairs(dataset, config, tmp_path):
         samples[0, 50]
     samples.num_refs = None
     assert len(samples[1, 50]['segments']) == 1
-    pairing.write_pairs(path, catalog, [dict(target=0, type='demo', reference=8)])
+    pairing.write_pairs(path, catalog, [dict(target=0, type='custom_relation', reference=8)])
     changed = Samples(catalog, config, num_refs=1, pairs=path)
     assert epoch_data_id(changed) != epoch_data_id(samples)
-    pairing.write_pairs(path, catalog, [dict(target=0, type='history', reference=0)])
-    with pytest.raises(ValueError, match='trajectory demos'):
+    pairing.write_pairs(path, catalog, [dict(target=0, type='另一种关系', reference=7)])
+    renamed = Samples(catalog, config, num_refs=1, pairs=path)
+    assert renamed.pairs.get(0, 0).tolist() == [[1, 2]]
+    assert epoch_data_id(renamed) != epoch_data_id(samples)
+    pairing.write_pairs(path, catalog, [dict(target=0, type='custom_relation', reference=0)])
+    with pytest.raises(ValueError, match='different reference trajectory'):
+        Samples(catalog, config, pairs=path)
+
+
+def test_sampler_checks_trajectory_inputs_independently_of_relation_name(dataset, config, tmp_path):
+    pq.write_table(pa.table({'image_id': ['item'], 'path': ['item.png']}), tmp_path / 'images.parquet')
+    catalog = build_catalog(tmp_path / 'catalog.parquet', [
+        dict(path=dataset, source='robot'), dict(path=tmp_path, source='photos', type='image')])
+    image = int(catalog.ids[-1])
+    path = tmp_path / 'pairs.parquet'
+    for target, reference, column in [(0, image, 'reference'), (image, 0, 'target')]:
+        pairing.write_pairs(path, catalog, [dict(target=target, type='custom', reference=reference)])
+        with pytest.raises(ValueError, match=f'{column} IDs must identify trajectories'):
+            Samples(catalog, config, pairs=path)
+    pairing.write_pairs(path, catalog, [dict(target=0, type=k, reference=1) for k in ('a', 'b')])
+    with pytest.raises(ValueError, match='one relation'):
         Samples(catalog, config, pairs=path)
 
 

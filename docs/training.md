@@ -40,10 +40,11 @@ and inputs. To reuse weights in a new catalog run, use `--init-from` and a
 fresh output directory.
 
 With `max_refs=0` no pair file is needed. For catalog reference sampling,
-pass `--pairs /data/pairing/demo.parquet --set max_refs=2`. Use one
+pass `--pairs /data/pairing/pairs.parquet --set max_refs=2`. Use one
 [relation](https://github.com/BotRunner64/LOOM-data/blob/main/docs/contract/pairing.md)
-per file, either `demo` or `calibration`, with trajectories at both ends.
-The policy requires measured state for every reference. A target with no
+per file. The sampler accepts any relation name and requires two distinct
+trajectories with measured state. It draws a window anywhere in the reference,
+so a self-pair could expose the target's future actions. A target with no
 candidates receives no references during training. Evaluation with a fixed
 `--refs` count requires enough candidates for each sampled target.
 
@@ -160,7 +161,7 @@ average errors across both arms and the entire horizon:
 Use separate held-out data to measure generalization. Training-set scores
 only measure fit, and neither measures closed-loop task success. To compare
 [reference counts](inference.md#cache-reference-demonstrations), add
-`--pairs data/demo.parquet --refs 0 1 2`. Each sampled target needs at least
+`--pairs data/pairs.parquet --refs 0 1 2`. Each sampled target needs at least
 two candidate references. Drawing
 references consumes random numbers, so the runs need not use identical
 windows even with the same seed. To test adaptation instead of open-loop

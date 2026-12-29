@@ -115,7 +115,7 @@ def catalog(dataset, tmp_path_factory):
 @pytest.fixture(scope='session')
 def pairs(catalog):
     path = catalog.path.with_name('pairs.parquet')
-    write_pairs(path, catalog, [dict(target=int(i), type='demo', reference=int(j))
+    write_pairs(path, catalog, [dict(target=int(i), type='same_task', reference=int(j))
                                 for i in catalog.ids for j in catalog.ids if i != j])
     return path
 

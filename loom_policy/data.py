@@ -37,8 +37,8 @@ class PairIndex:
         from loom_data.pairing import read_pairs
         pairs = read_pairs(path, catalog)
         kinds = pairs['type'].unique().to_pylist()
-        if len(kinds) != 1 or kinds[0] not in ('demo', 'calibration'):
-            raise ValueError('Supply a table of trajectory demos or a table of calibrations')
+        if len(kinds) != 1:
+            raise ValueError('The trajectory sampler expects one relation per pair table')
         self.kind = kinds[0]
         ids = np.concatenate([s.catalog_ids for s in sources])
         self.starts = np.cumsum([0] + [len(s.episodes) for s in sources])
@@ -49,11 +49,15 @@ class PairIndex:
             keys = pairs[column].to_numpy()
             positions = np.searchsorted(sorted_ids, keys)
             if np.any(positions == len(ids)) or np.any(sorted_ids[positions] != keys):
-                raise ValueError('Policy references require trajectories with measured state')
+                raise ValueError(f'Policy {column} IDs must identify trajectories with measured state')
             return order[positions]
 
         targets = locate('target')
-        refs = locate('reference')[targets.argsort(kind='stable')]
+        refs = locate('reference')
+        # An unrestricted window from the target could reveal the actions being predicted.
+        if np.any(targets == refs):
+            raise ValueError('The trajectory sampler requires a different reference trajectory')
+        refs = refs[targets.argsort(kind='stable')]
         self.offsets = np.cumsum(np.bincount(targets, minlength=len(ids)), dtype=np.int64)
         numbers = np.searchsorted(self.starts, refs, side='right') - 1
         self.candidates = np.column_stack((numbers, refs - self.starts[numbers]))

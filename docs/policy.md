@@ -158,7 +158,7 @@ is useful to that objective only insofar as it helps predict those targets.
 
 All shipped presets use `max_refs=0`. To enable references in a new
 [multi-dataset run](pretraining.md#launch-on-eight-gpus), add
-`--pairs data/demo.parquet --set max_refs=2`. The sampler draws a count from
+`--pairs data/pairs.parquet --set max_refs=2`. The sampler draws a count from
 0 through 2 and selects distinct candidates from the target's explicit
 pairs, limited by availability. A target without candidates uses only the
 current observation.

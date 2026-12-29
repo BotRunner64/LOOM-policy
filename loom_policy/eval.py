@@ -43,7 +43,7 @@ def main(argv=None, *, prog=None):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--data', required=True, help='evaluation catalog.parquet')
-    parser.add_argument('--pairs', help='external trajectory demo or calibration pairs for catalog input')
+    parser.add_argument('--pairs', help='pairs between distinct trajectories, one relation per file')
     parser.add_argument('--packed', help='packed export folder (loom-data pack) to read videos from')
     parser.add_argument('--refs', type=int, nargs='+', default=[0], help='numbers of reference segments to evaluate (default: 0)')
     parser.add_argument('--batches', type=int, default=32)
